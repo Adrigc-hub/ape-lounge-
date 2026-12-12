@@ -1,4 +1,5 @@
 const fs = require('fs');
+const crypto = require('crypto');
 const express = require('express');
 const {
   Client,
@@ -15,13 +16,18 @@ const {
   StringSelectMenuBuilder,
   ModalBuilder,
   TextInputBuilder,
-  TextInputStyle
+  TextInputStyle,
+  ChannelType
 } = require('discord.js');
 
 const TOKEN = process.env.TOKEN;
 const CLIENT_ID = process.env.CLIENT_ID;
 const PORT = process.env.PORT || 3000;
-const DASHBOARD_URL = process.env.DASHBOARD_URL || (process.env.RAILWAY_PUBLIC_DOMAIN ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}` : `http://localhost:${PORT}`);
+const DASHBOARD_URL =
+  process.env.DASHBOARD_URL ||
+  (process.env.RAILWAY_PUBLIC_DOMAIN
+    ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}`
+    : `http://localhost:${PORT}`);
 const DASHBOARD_PASS = process.env.DASHBOARD_PASS || 'apelounge2026';
 
 if (!TOKEN || !CLIENT_ID) {
@@ -30,7 +36,26 @@ if (!TOKEN || !CLIENT_ID) {
 }
 
 // ==========================================
-// EMOJI NORMALIZER & ROLE QUEUE (ANTI-BUG)
+// ALLOWED STAFF ROLES & PERMISSION CHECKS
+// ==========================================
+const ALLOWED_STAFF_ROLES = [
+  'co owner',
+  'owner',
+  'staff',
+  'control',
+  "kurixxa's helper"
+];
+
+function hasAuthorizedRole(member) {
+  if (!member) return false;
+  if (member.guild && member.guild.ownerId === member.id) return true;
+  return member.roles.cache.some(role =>
+    ALLOWED_STAFF_ROLES.includes(role.name.toLowerCase().trim())
+  );
+}
+
+// ==========================================
+// EMOJI NORMALIZER & ROLE QUEUE
 // ==========================================
 function normalizeEmoji(raw) {
   if (!raw) return '';
@@ -53,26 +78,17 @@ async function drainRoleQueue() {
 
   while (roleQueue.length > 0) {
     const { taskFn, resolve } = roleQueue.shift();
-    let success = false;
-
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
         await taskFn();
-        success = true;
         break;
       } catch (err) {
         const waitMs = err?.retryAfter ? Number(err.retryAfter) * 1000 + 250 : attempt * 450;
-        if (attempt < 3) {
-          await new Promise(r => setTimeout(r, waitMs));
-        } else {
-          console.error('Role action failed after retries:', err?.message || err);
-        }
+        if (attempt < 3) await new Promise(r => setTimeout(r, waitMs));
       }
     }
-
-    // Small pacing delay so Discord never rate-limits bulk reactions
-    await new Promise(r => setTimeout(r, 180));
-    resolve(success);
+    await new Promise(r => setTimeout(r, 160));
+    resolve(true);
   }
 
   processingQueue = false;
@@ -133,12 +149,14 @@ function getGuildConfig(db, guildId) {
         }
       },
       warns: {},
-      // Structure per msgId: { channelId, title, description, roles: { [normalizedEmoji]: roleId } }
+      notes: {},
+      todos: {},
       reactionRoles: {}
     };
     saveDB(db);
   } else {
-    // Migrate older reactionRoles format if needed
+    db.guilds[guildId].notes = db.guilds[guildId].notes || {};
+    db.guilds[guildId].todos = db.guilds[guildId].todos || {};
     const rr = db.guilds[guildId].reactionRoles || {};
     for (const [msgId, val] of Object.entries(rr)) {
       if (val && !val.roles) {
@@ -183,18 +201,14 @@ function parseRolePairs(guild, pairsText) {
 }
 
 // ==========================================
-// SLASH COMMANDS (IN ENGLISH)
+// SLASH COMMANDS (80+ COMMANDS IN ENGLISH)
 // ==========================================
 const commandBuilders = [
-  new SlashCommandBuilder()
-    .setName('dashboard')
-    .setDescription('Open the Web App Dashboard to configure the entire bot')
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
-
+  // Core & Systems
+  new SlashCommandBuilder().setName('dashboard').setDescription('Open the Web App Dashboard (Authorized roles only)'),
   new SlashCommandBuilder()
     .setName('reaction-roles')
     .setDescription('Create a reaction role panel in this channel')
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageRoles)
     .addStringOption(opt =>
       opt.setName('template')
         .setDescription('Choose a quick template or custom panel')
@@ -205,185 +219,349 @@ const commandBuilders = [
           { name: 'Template: Platforms (PC / Mobile / VR)', value: 'platform' }
         )
     ),
+  new SlashCommandBuilder().setName('edit-reaction-roles').setDescription('Pick and edit a reaction role panel from this channel (Authorized roles only)'),
+  new SlashCommandBuilder().setName('apply').setDescription('Submit an application (Staff, Beta Tester, etc.)'),
 
-  new SlashCommandBuilder()
-    .setName('edit-reaction-roles')
-    .setDescription('Pick and edit a reaction role panel from this channel')
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageRoles),
-
-  new SlashCommandBuilder()
-    .setName('apply')
-    .setDescription('Submit an application (Staff, Beta Tester, etc.)'),
-
-  // Moderation
-  new SlashCommandBuilder()
-    .setName('ban')
-    .setDescription('Ban a member from the server')
-    .setDefaultMemberPermissions(PermissionFlagsBits.BanMembers)
-    .addUserOption(opt => opt.setName('user').setDescription('Member to ban').setRequired(true))
-    .addStringOption(opt => opt.setName('reason').setDescription('Reason for the ban')),
-
-  new SlashCommandBuilder()
-    .setName('kick')
-    .setDescription('Kick a member from the server')
-    .setDefaultMemberPermissions(PermissionFlagsBits.KickMembers)
-    .addUserOption(opt => opt.setName('user').setDescription('Member to kick').setRequired(true))
-    .addStringOption(opt => opt.setName('reason').setDescription('Reason for the kick')),
-
-  new SlashCommandBuilder()
-    .setName('timeout')
-    .setDescription('Temporarily mute/timeout a member')
-    .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
-    .addUserOption(opt => opt.setName('user').setDescription('Member to timeout').setRequired(true))
-    .addIntegerOption(opt => opt.setName('minutes').setDescription('Duration in minutes').setRequired(true))
-    .addStringOption(opt => opt.setName('reason').setDescription('Reason for timeout')),
-
-  new SlashCommandBuilder()
-    .setName('untimeout')
-    .setDescription('Remove timeout from a member')
-    .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
-    .addUserOption(opt => opt.setName('user').setDescription('Member to untimeout').setRequired(true)),
-
-  new SlashCommandBuilder()
-    .setName('warn')
-    .setDescription('Issue a warning to a member')
-    .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
-    .addUserOption(opt => opt.setName('user').setDescription('Member to warn').setRequired(true))
-    .addStringOption(opt => opt.setName('reason').setDescription('Reason for warning').setRequired(true)),
-
-  new SlashCommandBuilder()
-    .setName('warnings')
-    .setDescription('View all warnings for a member')
-    .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
-    .addUserOption(opt => opt.setName('user').setDescription('Member to check').setRequired(true)),
-
-  new SlashCommandBuilder()
-    .setName('clearwarns')
-    .setDescription('Clear all warnings for a member')
-    .setDefaultMemberPermissions(PermissionFlagsBits.ModerateMembers)
-    .addUserOption(opt => opt.setName('user').setDescription('Member to clear').setRequired(true)),
-
-  new SlashCommandBuilder()
-    .setName('purge')
-    .setDescription('Delete multiple messages at once (1-100)')
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages)
-    .addIntegerOption(opt => opt.setName('amount').setDescription('Number of messages (1-100)').setRequired(true)),
-
-  new SlashCommandBuilder()
-    .setName('slowmode')
-    .setDescription('Set slowmode delay in the current channel')
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
-    .addIntegerOption(opt => opt.setName('seconds').setDescription('Delay in seconds (0 to disable)').setRequired(true)),
-
-  new SlashCommandBuilder()
-    .setName('lock')
-    .setDescription('Lock the current channel so @everyone cannot send messages')
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels),
-
-  new SlashCommandBuilder()
-    .setName('unlock')
-    .setDescription('Unlock the current channel for @everyone')
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels),
-
-  new SlashCommandBuilder()
-    .setName('nick')
-    .setDescription('Change a member nickname')
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageNicknames)
-    .addUserOption(opt => opt.setName('user').setDescription('Target member').setRequired(true))
-    .addStringOption(opt => opt.setName('nickname').setDescription('New nickname (leave empty to reset)')),
-
-  new SlashCommandBuilder()
-    .setName('role')
-    .setDescription('Add or remove a role from a member')
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageRoles)
-    .addStringOption(opt =>
-      opt.setName('action')
-        .setDescription('Add or remove')
-        .setRequired(true)
-        .addChoices({ name: 'Add', value: 'add' }, { name: 'Remove', value: 'remove' })
-    )
-    .addUserOption(opt => opt.setName('user').setDescription('Target member').setRequired(true))
-    .addRoleOption(opt => opt.setName('role').setDescription('Role to toggle').setRequired(true)),
-
-  // Utility
+  // Server & Member Info
+  new SlashCommandBuilder().setName('members').setDescription('Show total members, humans, and bots in this server'),
   new SlashCommandBuilder().setName('help').setDescription('Show all available bot commands'),
   new SlashCommandBuilder().setName('ping').setDescription('Check bot latency and API response time'),
-  new SlashCommandBuilder().setName('serverinfo').setDescription('Display information about this server'),
+  new SlashCommandBuilder().setName('serverinfo').setDescription('Display detailed information about this server'),
   new SlashCommandBuilder().setName('botinfo').setDescription('Display bot stats and uptime'),
-
   new SlashCommandBuilder()
     .setName('userinfo')
-    .setDescription('Display information about a user')
+    .setDescription('Display detailed information about a user')
     .addUserOption(opt => opt.setName('user').setDescription('User to inspect')),
-
   new SlashCommandBuilder()
     .setName('avatar')
     .setDescription('Get the high-res avatar of a user')
     .addUserOption(opt => opt.setName('user').setDescription('User to view')),
+  new SlashCommandBuilder()
+    .setName('banner')
+    .setDescription('Get the profile banner of a user')
+    .addUserOption(opt => opt.setName('user').setDescription('User to inspect')),
+  new SlashCommandBuilder()
+    .setName('roleinfo')
+    .setDescription('Inspect details of a role')
+    .addRoleOption(opt => opt.setName('role').setDescription('Role to inspect').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('channelinfo')
+    .setDescription('Inspect details of a channel')
+    .addChannelOption(opt => opt.setName('channel').setDescription('Channel to inspect')),
+  new SlashCommandBuilder().setName('boostinfo').setDescription('Check server boost tier and active boosters'),
+  new SlashCommandBuilder().setName('emojis').setDescription('List custom emojis in this server'),
+  new SlashCommandBuilder().setName('roleslist').setDescription('List roles in this server'),
 
+  // Moderation & OP Commands (Authorized roles only)
+  new SlashCommandBuilder()
+    .setName('ban')
+    .setDescription('Ban a member from the server (Authorized roles only)')
+    .addUserOption(opt => opt.setName('user').setDescription('Member to ban').setRequired(true))
+    .addStringOption(opt => opt.setName('reason').setDescription('Reason for the ban')),
+  new SlashCommandBuilder()
+    .setName('softban')
+    .setDescription('Ban and immediately unban to clear 7 days of messages (Authorized roles only)')
+    .addUserOption(opt => opt.setName('user').setDescription('Member to softban').setRequired(true))
+    .addStringOption(opt => opt.setName('reason').setDescription('Reason')),
+  new SlashCommandBuilder()
+    .setName('kick')
+    .setDescription('Kick a member from the server (Authorized roles only)')
+    .addUserOption(opt => opt.setName('user').setDescription('Member to kick').setRequired(true))
+    .addStringOption(opt => opt.setName('reason').setDescription('Reason for the kick')),
+  new SlashCommandBuilder()
+    .setName('timeout')
+    .setDescription('Temporarily timeout a member (Authorized roles only)')
+    .addUserOption(opt => opt.setName('user').setDescription('Member to timeout').setRequired(true))
+    .addIntegerOption(opt => opt.setName('minutes').setDescription('Duration in minutes').setRequired(true))
+    .addStringOption(opt => opt.setName('reason').setDescription('Reason for timeout')),
+  new SlashCommandBuilder()
+    .setName('untimeout')
+    .setDescription('Remove timeout from a member (Authorized roles only)')
+    .addUserOption(opt => opt.setName('user').setDescription('Member to untimeout').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('warn')
+    .setDescription('Issue a warning to a member (Authorized roles only)')
+    .addUserOption(opt => opt.setName('user').setDescription('Member to warn').setRequired(true))
+    .addStringOption(opt => opt.setName('reason').setDescription('Reason for warning').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('warnings')
+    .setDescription('View all warnings for a member (Authorized roles only)')
+    .addUserOption(opt => opt.setName('user').setDescription('Member to check').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('clearwarns')
+    .setDescription('Clear all warnings for a member (Authorized roles only)')
+    .addUserOption(opt => opt.setName('user').setDescription('Member to clear').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('purge')
+    .setDescription('Delete multiple messages at once (1-100) (Authorized roles only)')
+    .addIntegerOption(opt => opt.setName('amount').setDescription('Number of messages (1-100)').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('slowmode')
+    .setDescription('Set slowmode delay in the current channel (Authorized roles only)')
+    .addIntegerOption(opt => opt.setName('seconds').setDescription('Delay in seconds (0 to disable)').setRequired(true)),
+  new SlashCommandBuilder().setName('lock').setDescription('Lock the current channel for @everyone (Authorized roles only)'),
+  new SlashCommandBuilder().setName('unlock').setDescription('Unlock the current channel for @everyone (Authorized roles only)'),
+  new SlashCommandBuilder()
+    .setName('nick')
+    .setDescription('Change a member nickname (Authorized roles only)')
+    .addUserOption(opt => opt.setName('user').setDescription('Target member').setRequired(true))
+    .addStringOption(opt => opt.setName('nickname').setDescription('New nickname (leave empty to reset)')),
+  new SlashCommandBuilder()
+    .setName('role')
+    .setDescription('Add or remove a role from a member (Authorized roles only)')
+    .addStringOption(opt =>
+      opt.setName('action').setDescription('Add or remove').setRequired(true)
+        .addChoices({ name: 'Add', value: 'add' }, { name: 'Remove', value: 'remove' })
+    )
+    .addUserOption(opt => opt.setName('user').setDescription('Target member').setRequired(true))
+    .addRoleOption(opt => opt.setName('role').setDescription('Role to toggle').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('tempban')
+    .setDescription('Ban a user for X minutes then unban automatically (Authorized roles only)')
+    .addUserOption(opt => opt.setName('user').setDescription('User to tempban').setRequired(true))
+    .addIntegerOption(opt => opt.setName('minutes').setDescription('Ban duration in minutes').setRequired(true))
+    .addStringOption(opt => opt.setName('reason').setDescription('Reason')),
+  new SlashCommandBuilder()
+    .setName('unban')
+    .setDescription('Unban a user by their User ID (Authorized roles only)')
+    .addStringOption(opt => opt.setName('userid').setDescription('Discord User ID').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('vcmove')
+    .setDescription('Move a member to another voice channel (Authorized roles only)')
+    .addUserOption(opt => opt.setName('user').setDescription('Member in voice').setRequired(true))
+    .addChannelOption(opt => opt.setName('channel').setDescription('Destination voice channel').addChannelTypes(ChannelType.GuildVoice).setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('vckick')
+    .setDescription('Disconnect a member from their current voice channel (Authorized roles only)')
+    .addUserOption(opt => opt.setName('user').setDescription('Member in voice').setRequired(true)),
+
+  // Super Useful Utilities
   new SlashCommandBuilder()
     .setName('poll')
     .setDescription('Create a quick Yes/No poll')
     .addStringOption(opt => opt.setName('question').setDescription('Poll question').setRequired(true)),
-
   new SlashCommandBuilder()
     .setName('announce')
-    .setDescription('Send a formatted announcement embed')
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages)
+    .setDescription('Send a formatted announcement embed (Authorized roles only)')
     .addStringOption(opt => opt.setName('title').setDescription('Announcement title').setRequired(true))
     .addStringOption(opt => opt.setName('message').setDescription('Announcement body').setRequired(true)),
-
   new SlashCommandBuilder()
     .setName('say')
-    .setDescription('Make the bot send a plain message')
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages)
+    .setDescription('Make the bot send a plain message (Authorized roles only)')
     .addStringOption(opt => opt.setName('text').setDescription('Message text').setRequired(true)),
-
   new SlashCommandBuilder()
     .setName('remind')
     .setDescription('Set a quick reminder in minutes')
     .addIntegerOption(opt => opt.setName('minutes').setDescription('Minutes until reminder').setRequired(true))
     .addStringOption(opt => opt.setName('note').setDescription('What to remind you about').setRequired(true)),
-
   new SlashCommandBuilder()
     .setName('math')
-    .setDescription('Calculate a basic math expression')
+    .setDescription('Calculate a math expression')
     .addStringOption(opt => opt.setName('expression').setDescription('Example: (25 * 4) / 2').setRequired(true)),
-
+  new SlashCommandBuilder().setName('snipe').setDescription('View the last deleted message in this channel'),
   new SlashCommandBuilder()
-    .setName('snipe')
-    .setDescription('View the last deleted message in this channel'),
+    .setName('calc')
+    .setDescription('Calculate percentage, tip, or discount')
+    .addNumberOption(opt => opt.setName('percent').setDescription('Percentage (e.g. 20)').setRequired(true))
+    .addNumberOption(opt => opt.setName('value').setDescription('Base number (e.g. 150)').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('tempconvert')
+    .setDescription('Convert temperature between Celsius and Fahrenheit')
+    .addNumberOption(opt => opt.setName('value').setDescription('Temperature value').setRequired(true))
+    .addStringOption(opt =>
+      opt.setName('unit').setDescription('Convert from C or F').setRequired(true)
+        .addChoices({ name: 'Celsius to Fahrenheit', value: 'c2f' }, { name: 'Fahrenheit to Celsius', value: 'f2c' })
+    ),
+  new SlashCommandBuilder()
+    .setName('unitconvert')
+    .setDescription('Convert common length/weight units (km/mi, kg/lb)')
+    .addNumberOption(opt => opt.setName('value').setDescription('Value to convert').setRequired(true))
+    .addStringOption(opt =>
+      opt.setName('mode').setDescription('Conversion type').setRequired(true)
+        .addChoices(
+          { name: 'Kilometers to Miles', value: 'km2mi' },
+          { name: 'Miles to Kilometers', value: 'mi2km' },
+          { name: 'Kilograms to Pounds', value: 'kg2lb' },
+          { name: 'Pounds to Kilograms', value: 'lb2kg' }
+        )
+    ),
+  new SlashCommandBuilder()
+    .setName('unix')
+    .setDescription('Generate Discord relative/full timestamps for now or +X minutes')
+    .addIntegerOption(opt => opt.setName('add_minutes').setDescription('Minutes from now (default 0)')),
+  new SlashCommandBuilder()
+    .setName('uuid')
+    .setDescription('Generate a random UUID v4 identifier'),
+  new SlashCommandBuilder()
+    .setName('password')
+    .setDescription('Generate a strong random password')
+    .addIntegerOption(opt => opt.setName('length').setDescription('Length (8-64, default 16)')),
+  new SlashCommandBuilder()
+    .setName('hash')
+    .setDescription('Generate SHA-256 hash of text')
+    .addStringOption(opt => opt.setName('text').setDescription('Text to hash').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('base64')
+    .setDescription('Encode or decode Base64 text')
+    .addStringOption(opt =>
+      opt.setName('action').setDescription('Encode or Decode').setRequired(true)
+        .addChoices({ name: 'Encode', value: 'encode' }, { name: 'Decode', value: 'decode' })
+    )
+    .addStringOption(opt => opt.setName('text').setDescription('Input text').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('color')
+    .setDescription('Preview a HEX color code')
+    .addStringOption(opt => opt.setName('hex').setDescription('Example: #5865F2 or 5865F2').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('wordcount')
+    .setDescription('Count words and characters in text')
+    .addStringOption(opt => opt.setName('text').setDescription('Text to analyze').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('reverse')
+    .setDescription('Reverse any text string')
+    .addStringOption(opt => opt.setName('text').setDescription('Text to reverse').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('uppercase')
+    .setDescription('Convert text to UPPERCASE')
+    .addStringOption(opt => opt.setName('text').setDescription('Text').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('lowercase')
+    .setDescription('Convert text to lowercase')
+    .addStringOption(opt => opt.setName('text').setDescription('Text').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('embed')
+    .setDescription('Build a custom colored embed message')
+    .addStringOption(opt => opt.setName('title').setDescription('Embed title').setRequired(true))
+    .addStringOption(opt => opt.setName('description').setDescription('Embed description').setRequired(true))
+    .addStringOption(opt => opt.setName('color').setDescription('Optional hex color like #00ff88')),
+  new SlashCommandBuilder()
+    .setName('note')
+    .setDescription('Save, view, or delete personal quick notes')
+    .addStringOption(opt =>
+      opt.setName('action').setDescription('Action').setRequired(true)
+        .addChoices({ name: 'Add', value: 'add' }, { name: 'List', value: 'list' }, { name: 'Clear', value: 'clear' })
+    )
+    .addStringOption(opt => opt.setName('content').setDescription('Note text (for Add)')),
+  new SlashCommandBuilder()
+    .setName('todo')
+    .setDescription('Manage your personal to-do checklist')
+    .addStringOption(opt =>
+      opt.setName('action').setDescription('Action').setRequired(true)
+        .addChoices({ name: 'Add', value: 'add' }, { name: 'List', value: 'list' }, { name: 'Done/Clear', value: 'clear' })
+    )
+    .addStringOption(opt => opt.setName('task').setDescription('Task description (for Add)')),
+  new SlashCommandBuilder()
+    .setName('pick')
+    .setDescription('Pick one random item from comma-separated choices')
+    .addStringOption(opt => opt.setName('options').setDescription('Example: Pizza, Burgers, Tacos').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('teams')
+    .setDescription('Split comma-separated names into two random teams')
+    .addStringOption(opt => opt.setName('players').setDescription('Example: Alex, Sam, Leo, Mia').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('countdown')
+    .setDescription('Start a quick countdown in seconds (1-60)')
+    .addIntegerOption(opt => opt.setName('seconds').setDescription('Seconds (1-60)').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('afk')
+    .setDescription('Set an AFK status reason')
+    .addStringOption(opt => opt.setName('reason').setDescription('Why are you AFK?')),
+  new SlashCommandBuilder()
+    .setName('qr')
+    .setDescription('Generate a QR code image link for any text or URL')
+    .addStringOption(opt => opt.setName('data').setDescription('Text or URL').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('shorten')
+    .setDescription('Format text inside a clean code block')
+    .addStringOption(opt => opt.setName('text').setDescription('Text to format').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('jsonfmt')
+    .setDescription('Validate and pretty-format JSON text')
+    .addStringOption(opt => opt.setName('raw').setDescription('Raw JSON string').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('pinghost')
+    .setDescription('Check HTTP status and response time of a website URL')
+    .addStringOption(opt => opt.setName('url').setDescription('Example: https://discord.com').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('inviteinfo')
+    .setDescription('Inspect details of a Discord invite code or link')
+    .addStringOption(opt => opt.setName('invite').setDescription('Invite code or URL').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('threadcreate')
+    .setDescription('Create a public discussion thread in this channel (Authorized roles only)')
+    .addStringOption(opt => opt.setName('name').setDescription('Thread name').setRequired(true)),
 
-  // Fun & Talk
+  // Fun, Games & Talk
   new SlashCommandBuilder()
     .setName('talk')
     .setDescription('Chat with the bot, get a joke, or hear a random fun fact')
     .addStringOption(opt =>
-      opt.setName('mode')
-        .setDescription('What do you want the bot to say?')
-        .setRequired(false)
-        .addChoices(
-          { name: 'Tell a Joke', value: 'joke' },
-          { name: 'Fun Fact', value: 'fact' },
-          { name: 'Motivational / Chat', value: 'chat' }
-        )
+      opt.setName('mode').setDescription('Mode')
+        .addChoices({ name: 'Tell a Joke', value: 'joke' }, { name: 'Fun Fact', value: 'fact' }, { name: 'Chat', value: 'chat' })
     )
     .addStringOption(opt => opt.setName('prompt').setDescription('Optional message to say to the bot')),
-
   new SlashCommandBuilder()
     .setName('8ball')
     .setDescription('Ask the magic 8-ball a question')
-    .addStringOption(opt => opt.setName('question').setDescription('Your yes/no question').setRequired(true)),
-
+    .addStringOption(opt => opt.setName('question').setDescription('Your question').setRequired(true)),
   new SlashCommandBuilder().setName('coinflip').setDescription('Flip a coin (Heads or Tails)'),
   new SlashCommandBuilder()
     .setName('roll')
     .setDescription('Roll a dice')
-    .addIntegerOption(opt => opt.setName('sides').setDescription('Number of sides (default 6)'))
+    .addIntegerOption(opt => opt.setName('sides').setDescription('Sides (default 6)')),
+  new SlashCommandBuilder()
+    .setName('rps')
+    .setDescription('Play Rock Paper Scissors against Ape Lounge')
+    .addStringOption(opt =>
+      opt.setName('choice').setDescription('Choose rock, paper, or scissors').setRequired(true)
+        .addChoices({ name: 'Rock', value: 'rock' }, { name: 'Paper', value: 'paper' }, { name: 'Scissors', value: 'scissors' })
+    ),
+  new SlashCommandBuilder().setName('joke').setDescription('Get a random programming or everyday joke'),
+  new SlashCommandBuilder().setName('fact').setDescription('Get a random interesting fact'),
+  new SlashCommandBuilder().setName('quote').setDescription('Get a short motivational or focus quote'),
+  new SlashCommandBuilder().setName('roast').setDescription('Lighthearted friendly roast'),
+  new SlashCommandBuilder().setName('compliment').setDescription('Send a positive compliment'),
+  new SlashCommandBuilder()
+    .setName('rate')
+    .setDescription('Rate anything from 0 to 10')
+    .addStringOption(opt => opt.setName('thing').setDescription('What to rate').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('ship')
+    .setDescription('Calculate compatibility percentage between two users')
+    .addUserOption(opt => opt.setName('user1').setDescription('First user').setRequired(true))
+    .addUserOption(opt => opt.setName('user2').setDescription('Second user').setRequired(true)),
+  new SlashCommandBuilder().setName('trivia').setDescription('Get a quick trivia question with answer spoiler'),
+  new SlashCommandBuilder().setName('riddle').setDescription('Get a quick riddle with hidden answer'),
+  new SlashCommandBuilder()
+    .setName('emojify')
+    .setDescription('Turn letters into regional indicator emojis')
+    .addStringOption(opt => opt.setName('text').setDescription('Short word or text').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('clap')
+    .setDescription('Add clap emojis between words 👏')
+    .addStringOption(opt => opt.setName('text').setDescription('Text').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('mock')
+    .setDescription('Convert text into alternating sPoNgEbOb casing')
+    .addStringOption(opt => opt.setName('text').setDescription('Text').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('choose')
+    .setDescription('Decide between two choices')
+    .addStringOption(opt => opt.setName('a').setDescription('Option A').setRequired(true))
+    .addStringOption(opt => opt.setName('b').setDescription('Option B').setRequired(true)),
+  new SlashCommandBuilder().setName('fortune').setDescription('Open a digital fortune cookie'),
+  new SlashCommandBuilder().setName('slots').setDescription('Spin a quick emoji slot machine')
 ];
 
 const allCommandNames = commandBuilders.map(c => c.name);
 const commandsJSON = commandBuilders.map(c => c.toJSON());
+
+const OP_STAFF_COMMANDS = new Set([
+  'dashboard', 'edit-reaction-roles', 'ban', 'softban', 'tempban', 'unban',
+  'kick', 'timeout', 'untimeout', 'warn', 'warnings', 'clearwarns', 'purge',
+  'slowmode', 'lock', 'unlock', 'nick', 'role', 'vcmove', 'vckick',
+  'announce', 'say', 'threadcreate'
+]);
 
 // ==========================================
 // DISCORD CLIENT
@@ -394,12 +572,14 @@ const client = new Client({
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
     GatewayIntentBits.GuildMessageReactions,
-    GatewayIntentBits.GuildMembers
+    GatewayIntentBits.GuildMembers,
+    GatewayIntentBits.GuildVoiceStates
   ],
   partials: [Partials.Message, Partials.Channel, Partials.Reaction]
 });
 
 const snipedMessages = new Map();
+const afkUsers = new Map();
 
 client.on('messageDelete', (msg) => {
   if (!msg.guild || !msg.content || msg.author?.bot) return;
@@ -423,7 +603,7 @@ client.once('ready', async () => {
 });
 
 // ==========================================
-// IMPROVED WEB APP DASHBOARD (EXPRESS)
+// WEB APP DASHBOARD (EXPRESS)
 // ==========================================
 const app = express();
 app.use(express.urlencoded({ extended: true }));
@@ -498,7 +678,7 @@ function renderDashboardHTML(guild, cfg, msg = '') {
   <style>
     * { box-sizing: border-box; }
     body { font-family: system-ui, -apple-system, sans-serif; background: #0b0d13; color: #eef1f8; margin: 0; padding: 16px; }
-    .container { max-width: 780px; margin: auto; }
+    .container { max-width: 820px; margin: auto; }
     .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
     h1 { margin: 0; font-size: 22px; color: #8ea1ff; }
     h2 { margin: 0 0 12px; font-size: 18px; color: #fff; }
@@ -517,11 +697,10 @@ function renderDashboardHTML(guild, cfg, msg = '') {
       border: 1px solid #2f374d; border-radius: 8px; padding: 10px; margin: 6px 0 12px; font-size: 14px;
     }
     button { background: #5865F2; color: #fff; border: none; border-radius: 8px; padding: 10px 16px; font-weight: 600; cursor: pointer; font-size: 14px; }
-    button:hover { background: #4752c4; }
     .btn-danger { background: #da373c; padding: 6px 12px; font-size: 12px; }
     .btn-ghost { background: #23293a; color: #dce3f7; text-decoration: none; padding: 8px 12px; border-radius: 8px; font-size: 13px; }
-    .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
-    .chip { background: #10131c; border: 1px solid #2a3247; padding: 6px 10px; border-radius: 20px; font-size: 13px; cursor: pointer; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+    .chip { background: #10131c; border: 1px solid #2a3247; padding: 5px 9px; border-radius: 20px; font-size: 12px; cursor: pointer; }
     .banner { background: #1d7a46; color: #fff; padding: 12px 14px; border-radius: 10px; margin-bottom: 14px; font-weight: 500; }
   </style>
 </head>
@@ -530,7 +709,7 @@ function renderDashboardHTML(guild, cfg, msg = '') {
     <div class="header">
       <div>
         <h1>🦍 Ape Lounge Control Center</h1>
-        <p class="muted">Server: <strong>${guild.name}</strong> • ID: <code>${guild.id}</code></p>
+        <p class="muted">Server: <strong>${guild.name}</strong> • Authorized Roles: <code>Co Owner, Owner, Staff, Control, Kurixxa's Helper</code></p>
       </div>
       <a class="btn-ghost" href="/guild/${guild.id}?pass=${encodeURIComponent(DASHBOARD_PASS)}">↻ Refresh</a>
     </div>
@@ -583,7 +762,7 @@ function renderDashboardHTML(guild, cfg, msg = '') {
     </div>
 
     <div class="card">
-      <h2>🎛️ Command Toggles</h2>
+      <h2>🎛️ Command Toggles (${allCommandNames.length} Total)</h2>
       <form method="POST" action="/guild/${guild.id}/commands">
         <input type="hidden" name="pass" value="${DASHBOARD_PASS}">
         <div class="chips">${cmdCheckboxes}</div>
@@ -726,17 +905,28 @@ app.post('/guild/:id/edit-rr', async (req, res) => {
 app.listen(PORT, () => console.log(`Web Dashboard running on port ${PORT}`));
 
 // ==========================================
-// MESSAGE LISTENER (AUTO-MOD + MULTILINGUAL BETA TESTER)
+// MESSAGE LISTENER (AUTO-MOD + AFK + BETA DETECTOR)
 // ==========================================
 client.on('messageCreate', async (message) => {
   if (!message.guild || message.author.bot) return;
+
+  if (afkUsers.has(message.author.id)) {
+    afkUsers.delete(message.author.id);
+    await message.reply(`👋 Welcome back ${message.author}, I removed your AFK status.`).catch(() => {});
+  }
+
+  for (const [uid, reason] of afkUsers.entries()) {
+    if (message.mentions.users.has(uid)) {
+      await message.reply(`💤 <@${uid}> is currently AFK: *${reason}*`).catch(() => {});
+    }
+  }
 
   const db = loadDB();
   const cfg = getGuildConfig(db, message.guild.id);
   const contentLower = message.content.toLowerCase();
 
   // 1. Auto-Mod
-  if (cfg.automod.enabled && !message.member.permissions.has(PermissionFlagsBits.Administrator)) {
+  if (cfg.automod.enabled && !hasAuthorizedRole(message.member)) {
     const hasBadWord = cfg.automod.badWords.some(word => {
       const regex = new RegExp(`\\b${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
       return regex.test(contentLower);
@@ -818,8 +1008,32 @@ client.on('interactionCreate', async (interaction) => {
   if (interaction.isChatInputCommand()) {
     const cmd = interaction.commandName;
 
+    if (OP_STAFF_COMMANDS.has(cmd) && !hasAuthorizedRole(interaction.member)) {
+      return interaction.reply({
+        content: '🚫 OP command locked. Only **Co Owner, Owner, Staff, Control, or Kurixxa\'s Helper** can use `/' + cmd + '`.',
+        ephemeral: true
+      });
+    }
+
     if (cmd !== 'dashboard' && cfg.disabledCommands.includes(cmd)) {
       return interaction.reply({ content: `🔴 The command \`/${cmd}\` is currently disabled in the Web Dashboard.`, ephemeral: true });
+    }
+
+    // /members
+    if (cmd === 'members') {
+      await interaction.guild.members.fetch().catch(() => {});
+      const total = interaction.guild.memberCount;
+      const bots = interaction.guild.members.cache.filter(m => m.user.bot).size;
+      const humans = Math.max(0, total - bots);
+      const embed = new EmbedBuilder()
+        .setTitle(`👥 ${interaction.guild.name} — Members`)
+        .setColor(0x5865F2)
+        .addFields(
+          { name: 'Total Members', value: `**${total}**`, inline: true },
+          { name: 'Humans', value: `**${humans}**`, inline: true },
+          { name: 'Bots', value: `**${bots}**`, inline: true }
+        );
+      return interaction.reply({ embeds: [embed] });
     }
 
     // /dashboard
@@ -828,15 +1042,9 @@ client.on('interactionCreate', async (interaction) => {
       const embed = new EmbedBuilder()
         .setTitle('🌐 Ape Lounge Web App Dashboard')
         .setColor(0x5865F2)
-        .setDescription(
-          'Click the button below to open the Web App where you can configure Auto-Mod, Applications, Reaction Roles, and toggle all commands.'
-        );
-
+        .setDescription('Click the button below to open the Web App where you can edit Auto-Mod, Applications, Reaction Roles, and commands.');
       const row = new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-          .setLabel('Open Web Dashboard')
-          .setStyle(ButtonStyle.Link)
-          .setURL(link)
+        new ButtonBuilder().setLabel('Open Web Dashboard').setStyle(ButtonStyle.Link).setURL(link)
       );
       return interaction.reply({ embeds: [embed], components: [row], ephemeral: true });
     }
@@ -845,7 +1053,6 @@ client.on('interactionCreate', async (interaction) => {
     if (cmd === 'reaction-roles') {
       const tpl = interaction.options.getString('template');
       const modal = new ModalBuilder().setCustomId('rr_create_modal').setTitle('Create Reaction Roles');
-
       let title = 'Choose Your Roles';
       let desc = 'React below to automatically receive your roles:';
       let pairs = '🔔 = @Announcements\n🎮 = @Gamer';
@@ -868,7 +1075,7 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.showModal(modal);
     }
 
-    // /edit-reaction-roles -> Lists panels in THIS channel without needing message ID
+    // /edit-reaction-roles
     if (cmd === 'edit-reaction-roles') {
       const channelPanels = Object.entries(cfg.reactionRoles).filter(([msgId, data]) => {
         if (data.channelId) return data.channelId === interaction.channel.id;
@@ -920,27 +1127,52 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply({ content: '📋 Choose an application below:', components: [new ActionRowBuilder().addComponents(menu)], ephemeral: true });
     }
 
-    // /ban
+    // Moderation & OP commands
     if (cmd === 'ban') {
       const user = interaction.options.getUser('user');
       const reason = interaction.options.getString('reason') || 'No reason provided';
       const member = await interaction.guild.members.fetch(user.id).catch(() => null);
-      if (!member || !member.bannable) return interaction.reply({ content: '❌ Cannot ban this user (check role hierarchy).', ephemeral: true });
+      if (!member || !member.bannable) return interaction.reply({ content: '❌ Cannot ban this user.', ephemeral: true });
       await member.ban({ reason });
       return interaction.reply(`🔨 **${user.tag}** has been banned. Reason: *${reason}*`);
     }
 
-    // /kick
+    if (cmd === 'softban') {
+      const user = interaction.options.getUser('user');
+      const reason = interaction.options.getString('reason') || 'Softban cleanup';
+      const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+      if (!member || !member.bannable) return interaction.reply({ content: '❌ Cannot softban this user.', ephemeral: true });
+      await member.ban({ deleteMessageSeconds: 604800, reason });
+      await interaction.guild.members.unban(user.id, 'Softban complete').catch(() => {});
+      return interaction.reply(`🧹 **${user.tag}** was softbanned (messages cleared).`);
+    }
+
+    if (cmd === 'tempban') {
+      const user = interaction.options.getUser('user');
+      const minutes = Math.max(1, interaction.options.getInteger('minutes'));
+      const reason = interaction.options.getString('reason') || 'Temporary ban';
+      const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+      if (!member || !member.bannable) return interaction.reply({ content: '❌ Cannot tempban this user.', ephemeral: true });
+      await member.ban({ reason });
+      setTimeout(() => interaction.guild.members.unban(user.id, 'Tempban expired').catch(() => {}), minutes * 60 * 1000);
+      return interaction.reply(`⏳ **${user.tag}** tempbanned for **${minutes} minute(s)**.`);
+    }
+
+    if (cmd === 'unban') {
+      const userId = interaction.options.getString('userid').trim();
+      await interaction.guild.members.unban(userId).catch(() => null);
+      return interaction.reply(`🔓 Unbanned user ID \`${userId}\` if they were banned.`);
+    }
+
     if (cmd === 'kick') {
       const user = interaction.options.getUser('user');
       const reason = interaction.options.getString('reason') || 'No reason provided';
       const member = await interaction.guild.members.fetch(user.id).catch(() => null);
-      if (!member || !member.kickable) return interaction.reply({ content: '❌ Cannot kick this user (check role hierarchy).', ephemeral: true });
+      if (!member || !member.kickable) return interaction.reply({ content: '❌ Cannot kick this user.', ephemeral: true });
       await member.kick(reason);
       return interaction.reply(`👢 **${user.tag}** has been kicked. Reason: *${reason}*`);
     }
 
-    // /timeout
     if (cmd === 'timeout') {
       const user = interaction.options.getUser('user');
       const minutes = interaction.options.getInteger('minutes');
@@ -951,7 +1183,6 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply(`🔇 **${user.tag}** has been timed out for **${minutes} minutes**. Reason: *${reason}*`);
     }
 
-    // /untimeout
     if (cmd === 'untimeout') {
       const user = interaction.options.getUser('user');
       const member = await interaction.guild.members.fetch(user.id).catch(() => null);
@@ -960,7 +1191,6 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply(`🔊 Timeout removed for **${user.tag}**.`);
     }
 
-    // /warn
     if (cmd === 'warn') {
       const user = interaction.options.getUser('user');
       const reason = interaction.options.getString('reason');
@@ -970,7 +1200,6 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply(`⚠️ **${user.tag}** has been warned.\nReason: *${reason}*\nTotal warnings: **${cfg.warns[user.id].length}**`);
     }
 
-    // /warnings
     if (cmd === 'warnings') {
       const user = interaction.options.getUser('user');
       const list = cfg.warns[user.id] || [];
@@ -979,7 +1208,6 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply({ embeds: [new EmbedBuilder().setTitle(`Warnings for ${user.tag}`).setDescription(formatted).setColor(0xFEE75C)] });
     }
 
-    // /clearwarns
     if (cmd === 'clearwarns') {
       const user = interaction.options.getUser('user');
       cfg.warns[user.id] = [];
@@ -987,38 +1215,33 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply(`🧹 Cleared all warnings for **${user.tag}**.`);
     }
 
-    // /purge
     if (cmd === 'purge') {
       const amount = Math.min(100, Math.max(1, interaction.options.getInteger('amount')));
       const deleted = await interaction.channel.bulkDelete(amount, true).catch(() => null);
       return interaction.reply({ content: `🗑️ Deleted **${deleted ? deleted.size : 0}** messages.`, ephemeral: true });
     }
 
-    // /slowmode
     if (cmd === 'slowmode') {
       const seconds = Math.max(0, Math.min(21600, interaction.options.getInteger('seconds')));
       await interaction.channel.setRateLimitPerUser(seconds);
       return interaction.reply(`⏱️ Channel slowmode set to **${seconds} seconds**.`);
     }
 
-    // /lock & /unlock
     if (cmd === 'lock' || cmd === 'unlock') {
       const locking = cmd === 'lock';
       await interaction.channel.permissionOverwrites.edit(interaction.guild.roles.everyone, { SendMessages: !locking });
       return interaction.reply(locking ? '🔒 Channel locked.' : '🔓 Channel unlocked.');
     }
 
-    // /nick
     if (cmd === 'nick') {
       const user = interaction.options.getUser('user');
       const nick = interaction.options.getString('nickname') || null;
       const member = await interaction.guild.members.fetch(user.id).catch(() => null);
-      if (!member || !member.manageable) return interaction.reply({ content: '❌ Cannot change nickname for this user.', ephemeral: true });
+      if (!member || !member.manageable) return interaction.reply({ content: '❌ Cannot change nickname.', ephemeral: true });
       await member.setNickname(nick);
       return interaction.reply(`✏️ Updated nickname for **${user.tag}** to **${nick || 'default'}**.`);
     }
 
-    // /role
     if (cmd === 'role') {
       const action = interaction.options.getString('action');
       const user = interaction.options.getUser('user');
@@ -1034,42 +1257,57 @@ client.on('interactionCreate', async (interaction) => {
       }
     }
 
-    // /help
+    if (cmd === 'vcmove') {
+      const user = interaction.options.getUser('user');
+      const channel = interaction.options.getChannel('channel');
+      const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+      if (!member || !member.voice.channel) return interaction.reply({ content: '❌ User is not in a voice channel.', ephemeral: true });
+      await member.voice.setChannel(channel);
+      return interaction.reply(`🔊 Moved **${user.tag}** to ${channel}.`);
+    }
+
+    if (cmd === 'vckick') {
+      const user = interaction.options.getUser('user');
+      const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+      if (!member || !member.voice.channel) return interaction.reply({ content: '❌ User is not in a voice channel.', ephemeral: true });
+      await member.voice.disconnect();
+      return interaction.reply(`🔇 Disconnected **${user.tag}** from voice.`);
+    }
+
+    // Info & Server commands
     if (cmd === 'help') {
-      const embed = new EmbedBuilder()
-        .setTitle('🤖 Ape Lounge Commands')
-        .setColor(0x5865F2)
-        .addFields(
-          { name: '⚙️ Systems & Setup', value: '`/dashboard`, `/reaction-roles`, `/edit-reaction-roles`, `/apply`' },
-          { name: '🛡️ Moderation', value: '`/ban`, `/kick`, `/timeout`, `/untimeout`, `/warn`, `/warnings`, `/clearwarns`, `/purge`, `/slowmode`, `/lock`, `/unlock`, `/nick`, `/role`' },
-          { name: '🧰 Utility', value: '`/help`, `/ping`, `/serverinfo`, `/userinfo`, `/botinfo`, `/avatar`, `/poll`, `/announce`, `/say`, `/remind`, `/math`, `/snipe`' },
-          { name: '🎭 Fun & Talk', value: '`/talk`, `/8ball`, `/coinflip`, `/roll`' }
-        );
-      return interaction.reply({ embeds: [embed] });
+      return interaction.reply({
+        embeds: [new EmbedBuilder()
+          .setTitle('🤖 Ape Lounge Command Hub')
+          .setColor(0x5865F2)
+          .setDescription(`Total commands available: **${allCommandNames.length}**\nUse \`/members\` for member count or \`/dashboard\` for the Web App.`)
+          .addFields(
+            { name: '⚙️ Systems & OP Staff', value: '`/dashboard`, `/reaction-roles`, `/edit-reaction-roles`, `/apply`, `/members`, `/ban`, `/softban`, `/tempban`, `/unban`, `/kick`, `/timeout`, `/untimeout`, `/warn`, `/warnings`, `/clearwarns`, `/purge`, `/slowmode`, `/lock`, `/unlock`, `/nick`, `/role`, `/vcmove`, `/vckick`, `/announce`, `/say`, `/threadcreate`' },
+            { name: '🧰 Useful Tools', value: '`/help`, `/ping`, `/serverinfo`, `/botinfo`, `/userinfo`, `/avatar`, `/banner`, `/roleinfo`, `/channelinfo`, `/boostinfo`, `/emojis`, `/roleslist`, `/poll`, `/remind`, `/math`, `/snipe`, `/calc`, `/tempconvert`, `/unitconvert`, `/unix`, `/uuid`, `/password`, `/hash`, `/base64`, `/color`, `/wordcount`, `/reverse`, `/uppercase`, `/lowercase`, `/embed`, `/note`, `/todo`, `/pick`, `/teams`, `/countdown`, `/afk`, `/qr`, `/shorten`, `/jsonfmt`, `/pinghost`, `/inviteinfo`' },
+            { name: '🎭 Fun & Talk', value: '`/talk`, `/8ball`, `/coinflip`, `/roll`, `/rps`, `/joke`, `/fact`, `/quote`, `/roast`, `/compliment`, `/rate`, `/ship`, `/trivia`, `/riddle`, `/emojify`, `/clap`, `/mock`, `/choose`, `/fortune`, `/slots`' }
+          )]
+      });
     }
 
-    // /ping
-    if (cmd === 'ping') {
-      return interaction.reply(`🏓 Pong! WebSocket latency: **${client.ws.ping}ms**`);
-    }
+    if (cmd === 'ping') return interaction.reply(`🏓 Pong! WebSocket latency: **${client.ws.ping}ms**`);
 
-    // /serverinfo
     if (cmd === 'serverinfo') {
       const g = interaction.guild;
-      const embed = new EmbedBuilder()
-        .setTitle(g.name)
-        .setThumbnail(g.iconURL())
-        .setColor(0x5865F2)
-        .addFields(
-          { name: 'Owner', value: `<@${g.ownerId}>`, inline: true },
-          { name: 'Members', value: `${g.memberCount}`, inline: true },
-          { name: 'Channels', value: `${g.channels.cache.size}`, inline: true },
-          { name: 'Roles', value: `${g.roles.cache.size}`, inline: true }
-        );
-      return interaction.reply({ embeds: [embed] });
+      return interaction.reply({
+        embeds: [new EmbedBuilder()
+          .setTitle(g.name)
+          .setThumbnail(g.iconURL())
+          .setColor(0x5865F2)
+          .addFields(
+            { name: 'Owner', value: `<@${g.ownerId}>`, inline: true },
+            { name: 'Members', value: `${g.memberCount}`, inline: true },
+            { name: 'Channels', value: `${g.channels.cache.size}`, inline: true },
+            { name: 'Roles', value: `${g.roles.cache.size}`, inline: true },
+            { name: 'Boosts', value: `${g.premiumSubscriptionCount || 0} (Tier ${g.premiumTier})`, inline: true }
+          )]
+      });
     }
 
-    // /botinfo
     if (cmd === 'botinfo') {
       const uptimeMins = Math.floor(client.uptime / 60000);
       return interaction.reply({
@@ -1084,35 +1322,81 @@ client.on('interactionCreate', async (interaction) => {
       });
     }
 
-    // /userinfo
     if (cmd === 'userinfo') {
       const user = interaction.options.getUser('user') || interaction.user;
       const member = await interaction.guild.members.fetch(user.id).catch(() => null);
-      const embed = new EmbedBuilder()
-        .setTitle(user.tag)
-        .setThumbnail(user.displayAvatarURL())
-        .setColor(0x5865F2)
-        .addFields(
-          { name: 'ID', value: user.id, inline: true },
-          { name: 'Account Created', value: `<t:${Math.floor(user.createdTimestamp / 1000)}:R>`, inline: true },
-          { name: 'Joined Server', value: member ? `<t:${Math.floor(member.joinedTimestamp / 1000)}:R>` : 'N/A', inline: true }
-        );
-      return interaction.reply({ embeds: [embed] });
-    }
-
-    // /avatar
-    if (cmd === 'avatar') {
-      const user = interaction.options.getUser('user') || interaction.user;
       return interaction.reply({
-        embeds: [new EmbedBuilder().setTitle(`${user.tag}'s Avatar`).setImage(user.displayAvatarURL({ size: 1024 })).setColor(0x5865F2)]
+        embeds: [new EmbedBuilder()
+          .setTitle(user.tag)
+          .setThumbnail(user.displayAvatarURL())
+          .setColor(0x5865F2)
+          .addFields(
+            { name: 'ID', value: user.id, inline: true },
+            { name: 'Created', value: `<t:${Math.floor(user.createdTimestamp / 1000)}:R>`, inline: true },
+            { name: 'Joined', value: member ? `<t:${Math.floor(member.joinedTimestamp / 1000)}:R>` : 'N/A', inline: true }
+          )]
       });
     }
 
-    // /poll
+    if (cmd === 'avatar') {
+      const user = interaction.options.getUser('user') || interaction.user;
+      return interaction.reply({ embeds: [new EmbedBuilder().setTitle(`${user.tag}'s Avatar`).setImage(user.displayAvatarURL({ size: 1024 })).setColor(0x5865F2)] });
+    }
+
+    if (cmd === 'banner') {
+      const user = await interaction.options.getUser('user')?.fetch() || await interaction.user.fetch();
+      const url = user.bannerURL({ size: 1024 });
+      if (!url) return interaction.reply({ content: `❌ **${user.tag}** does not have a banner set.`, ephemeral: true });
+      return interaction.reply({ embeds: [new EmbedBuilder().setTitle(`${user.tag}'s Banner`).setImage(url).setColor(0x5865F2)] });
+    }
+
+    if (cmd === 'roleinfo') {
+      const role = interaction.options.getRole('role');
+      return interaction.reply({
+        embeds: [new EmbedBuilder()
+          .setTitle(`Role: ${role.name}`)
+          .setColor(role.color || 0x5865F2)
+          .addFields(
+            { name: 'ID', value: role.id, inline: true },
+            { name: 'Members', value: `${role.members.size}`, inline: true },
+            { name: 'Position', value: `${role.position}`, inline: true }
+          )]
+      });
+    }
+
+    if (cmd === 'channelinfo') {
+      const ch = interaction.options.getChannel('channel') || interaction.channel;
+      return interaction.reply({
+        embeds: [new EmbedBuilder()
+          .setTitle(`Channel: #${ch.name}`)
+          .setColor(0x5865F2)
+          .addFields(
+            { name: 'ID', value: ch.id, inline: true },
+            { name: 'Type', value: `${ch.type}`, inline: true },
+            { name: 'Slowmode', value: `${ch.rateLimitPerUser || 0}s`, inline: true }
+          )]
+      });
+    }
+
+    if (cmd === 'boostinfo') {
+      return interaction.reply(`🚀 **${interaction.guild.name}** has **${interaction.guild.premiumSubscriptionCount || 0}** boosts (**Level ${interaction.guild.premiumTier}**).`);
+    }
+
+    if (cmd === 'emojis') {
+      const list = interaction.guild.emojis.cache.map(e => `${e} \`:${e.name}:\``).slice(0, 30).join(' ') || 'No custom emojis.';
+      return interaction.reply({ embeds: [new EmbedBuilder().setTitle('Custom Emojis').setDescription(list).setColor(0x5865F2)] });
+    }
+
+    if (cmd === 'roleslist') {
+      const list = interaction.guild.roles.cache.filter(r => r.id !== interaction.guild.id).map(r => `${r}`).slice(0, 35).join(', ') || 'None';
+      return interaction.reply({ embeds: [new EmbedBuilder().setTitle('Server Roles').setDescription(list).setColor(0x5865F2)] });
+    }
+
+    // Utility commands
     if (cmd === 'poll') {
       const q = interaction.options.getString('question');
       const msg = await interaction.reply({
-        embeds: [new EmbedBuilder().setTitle('📊 Poll').setDescription(q).setColor(0xFEE75C).setFooter({ text: `Started by ${interaction.user.tag}` })],
+        embeds: [new EmbedBuilder().setTitle('📊 Poll').setDescription(q).setColor(0xFEE75C).setFooter({ text: `By ${interaction.user.tag}` })],
         fetchReply: true
       });
       await msg.react('👍');
@@ -1120,126 +1404,339 @@ client.on('interactionCreate', async (interaction) => {
       return;
     }
 
-    // /announce
     if (cmd === 'announce') {
-      const title = interaction.options.getString('title');
-      const body = interaction.options.getString('message');
       await interaction.channel.send({
-        embeds: [new EmbedBuilder().setTitle(`📢 ${title}`).setDescription(body).setColor(0x5865F2).setTimestamp()]
+        embeds: [new EmbedBuilder().setTitle(`📢 ${interaction.options.getString('title')}`).setDescription(interaction.options.getString('message')).setColor(0x5865F2).setTimestamp()]
       });
       return interaction.reply({ content: '✅ Announcement posted!', ephemeral: true });
     }
 
-    // /say
     if (cmd === 'say') {
-      const text = interaction.options.getString('text');
-      await interaction.channel.send(text);
+      await interaction.channel.send(interaction.options.getString('text'));
       return interaction.reply({ content: '✅ Sent!', ephemeral: true });
     }
 
-    // /remind
     if (cmd === 'remind') {
       const mins = Math.min(1440, Math.max(1, interaction.options.getInteger('minutes')));
       const note = interaction.options.getString('note');
-      setTimeout(() => {
-        interaction.channel.send(`⏰ ${interaction.user}, reminder: **${note}**`).catch(() => {});
-      }, mins * 60 * 1000);
+      setTimeout(() => interaction.channel.send(`⏰ ${interaction.user}, reminder: **${note}**`).catch(() => {}), mins * 60 * 1000);
       return interaction.reply(`⏰ I will remind you in **${mins} minute(s)**: *${note}*`);
     }
 
-    // /math
     if (cmd === 'math') {
       const expr = interaction.options.getString('expression');
-      if (!/^[0-9+\-*/().\s%]+$/.test(expr)) {
-        return interaction.reply({ content: '❌ Invalid characters. Only numbers and `+ - * / ( ) %` are allowed.', ephemeral: true });
-      }
+      if (!/^[0-9+\-*/().\s%]+$/.test(expr)) return interaction.reply({ content: '❌ Invalid math expression.', ephemeral: true });
       try {
-        const result = Function(`"use strict"; return (${expr})`)();
-        return interaction.reply(`🧮 \`${expr}\` = **${result}**`);
+        return interaction.reply(`🧮 \`${expr}\` = **${Function(`"use strict"; return (${expr})`)()}**`);
       } catch {
-        return interaction.reply({ content: '❌ Could not evaluate that math expression.', ephemeral: true });
+        return interaction.reply({ content: '❌ Could not calculate expression.', ephemeral: true });
       }
     }
 
-    // /snipe
     if (cmd === 'snipe') {
       const sniped = snipedMessages.get(interaction.channel.id);
-      if (!sniped) return interaction.reply({ content: '🕵️ Nothing to snipe in this channel!', ephemeral: true });
+      if (!sniped) return interaction.reply({ content: '🕵️ Nothing to snipe here.', ephemeral: true });
       return interaction.reply({
-        embeds: [new EmbedBuilder()
-          .setAuthor({ name: sniped.author, iconURL: sniped.avatar })
-          .setDescription(sniped.content)
-          .setColor(0xED4245)
-          .setTimestamp(sniped.time)]
+        embeds: [new EmbedBuilder().setAuthor({ name: sniped.author, iconURL: sniped.avatar }).setDescription(sniped.content).setColor(0xED4245).setTimestamp(sniped.time)]
       });
     }
 
-    // /talk
+    if (cmd === 'calc') {
+      const pct = interaction.options.getNumber('percent');
+      const val = interaction.options.getNumber('value');
+      const res = (pct / 100) * val;
+      return interaction.reply(`📐 **${pct}%** of **${val}** = **${res}** (Plus: ${val + res} | Minus: ${val - res})`);
+    }
+
+    if (cmd === 'tempconvert') {
+      const v = interaction.options.getNumber('value');
+      const mode = interaction.options.getString('unit');
+      if (mode === 'c2f') return interaction.reply(`🌡️ **${v}°C** = **${((v * 9) / 5 + 32).toFixed(1)}°F**`);
+      return interaction.reply(`🌡️ **${v}°F** = **${(((v - 32) * 5) / 9).toFixed(1)}°C**`);
+    }
+
+    if (cmd === 'unitconvert') {
+      const v = interaction.options.getNumber('value');
+      const mode = interaction.options.getString('mode');
+      const map = {
+        km2mi: `${v} km = **${(v * 0.621371).toFixed(2)} mi**`,
+        mi2km: `${v} mi = **${(v * 1.60934).toFixed(2)} km**`,
+        kg2lb: `${v} kg = **${(v * 2.20462).toFixed(2)} lb**`,
+        lb2kg: `${v} lb = **${(v * 0.453592).toFixed(2)} kg**`
+      };
+      return interaction.reply(`📏 ${map[mode]}`);
+    }
+
+    if (cmd === 'unix') {
+      const mins = interaction.options.getInteger('add_minutes') || 0;
+      const ts = Math.floor((Date.now() + mins * 60000) / 1000);
+      return interaction.reply(`🕒 Timestamp: <t:${ts}:F> — Relative: <t:${ts}:R> (\`<t:${ts}:R>\`)`);
+    }
+
+    if (cmd === 'uuid') return interaction.reply(`🆔 \`${crypto.randomUUID()}\``);
+
+    if (cmd === 'password') {
+      const len = Math.min(64, Math.max(8, interaction.options.getInteger('length') || 16));
+      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*';
+      let pass = '';
+      for (let i = 0; i < len; i++) pass += chars[crypto.randomInt(0, chars.length)];
+      return interaction.reply({ content: `🔐 Generated password: \`${pass}\``, ephemeral: true });
+    }
+
+    if (cmd === 'hash') {
+      const h = crypto.createHash('sha256').update(interaction.options.getString('text')).digest('hex');
+      return interaction.reply(`#️⃣ SHA-256: \`${h}\``);
+    }
+
+    if (cmd === 'base64') {
+      const action = interaction.options.getString('action');
+      const text = interaction.options.getString('text');
+      const out = action === 'encode' ? Buffer.from(text).toString('base64') : Buffer.from(text, 'base64').toString('utf8');
+      return interaction.reply(`🔤 Base64 (${action}): \`${out}\``);
+    }
+
+    if (cmd === 'color') {
+      const raw = interaction.options.getString('hex').replace('#', '').trim();
+      if (!/^[0-9a-fA-F]{6}$/.test(raw)) return interaction.reply({ content: '❌ Provide a 6-digit hex color like `#5865F2`.', ephemeral: true });
+      return interaction.reply({ embeds: [new EmbedBuilder().setTitle(`Color #${raw.toUpperCase()}`).setColor(parseInt(raw, 16))] });
+    }
+
+    if (cmd === 'wordcount') {
+      const t = interaction.options.getString('text').trim();
+      const words = t ? t.split(/\s+/).length : 0;
+      return interaction.reply(`📝 Words: **${words}** | Characters: **${t.length}**`);
+    }
+
+    if (cmd === 'reverse') return interaction.reply(`🔁 ${interaction.options.getString('text').split('').reverse().join('')}`);
+    if (cmd === 'uppercase') return interaction.reply(interaction.options.getString('text').toUpperCase());
+    if (cmd === 'lowercase') return interaction.reply(interaction.options.getString('text').toLowerCase());
+
+    if (cmd === 'embed') {
+      const cRaw = (interaction.options.getString('color') || '#5865F2').replace('#', '');
+      const color = /^[0-9a-fA-F]{6}$/.test(cRaw) ? parseInt(cRaw, 16) : 0x5865F2;
+      return interaction.reply({
+        embeds: [new EmbedBuilder().setTitle(interaction.options.getString('title')).setDescription(interaction.options.getString('description')).setColor(color)]
+      });
+    }
+
+    if (cmd === 'note') {
+      const action = interaction.options.getString('action');
+      const uid = interaction.user.id;
+      cfg.notes[uid] = cfg.notes[uid] || [];
+      if (action === 'add') {
+        const content = interaction.options.getString('content');
+        if (!content) return interaction.reply({ content: '❌ Provide note content.', ephemeral: true });
+        cfg.notes[uid].push(content);
+        saveDB(db);
+        return interaction.reply({ content: '🗒️ Note saved!', ephemeral: true });
+      } else if (action === 'list') {
+        const txt = cfg.notes[uid].length ? cfg.notes[uid].map((n, i) => `${i + 1}. ${n}`).join('\n') : 'No saved notes.';
+        return interaction.reply({ content: `🗒️ **Your Notes:**\n${txt}`, ephemeral: true });
+      } else {
+        cfg.notes[uid] = [];
+        saveDB(db);
+        return interaction.reply({ content: '🧹 Notes cleared.', ephemeral: true });
+      }
+    }
+
+    if (cmd === 'todo') {
+      const action = interaction.options.getString('action');
+      const uid = interaction.user.id;
+      cfg.todos[uid] = cfg.todos[uid] || [];
+      if (action === 'add') {
+        const task = interaction.options.getString('task');
+        if (!task) return interaction.reply({ content: '❌ Provide a task.', ephemeral: true });
+        cfg.todos[uid].push(task);
+        saveDB(db);
+        return interaction.reply({ content: `✅ Added task: **${task}**`, ephemeral: true });
+      } else if (action === 'list') {
+        const txt = cfg.todos[uid].length ? cfg.todos[uid].map((t, i) => `⬜ ${i + 1}. ${t}`).join('\n') : 'To-do list is empty.';
+        return interaction.reply({ content: `📋 **Your To-Do List:**\n${txt}`, ephemeral: true });
+      } else {
+        cfg.todos[uid] = [];
+        saveDB(db);
+        return interaction.reply({ content: '🎉 Cleared your to-do list!', ephemeral: true });
+      }
+    }
+
+    if (cmd === 'pick') {
+      const items = interaction.options.getString('options').split(',').map(s => s.trim()).filter(Boolean);
+      if (items.length < 2) return interaction.reply({ content: '❌ Enter at least 2 options separated by commas.', ephemeral: true });
+      return interaction.reply(`🎯 I pick: **${items[Math.floor(Math.random() * items.length)]}**`);
+    }
+
+    if (cmd === 'teams') {
+      const list = interaction.options.getString('players').split(',').map(s => s.trim()).filter(Boolean).sort(() => Math.random() - 0.5);
+      const mid = Math.ceil(list.length / 2);
+      return interaction.reply(`⚔️ **Team A:** ${list.slice(0, mid).join(', ') || 'None'}\n🛡️ **Team B:** ${list.slice(mid).join(', ') || 'None'}`);
+    }
+
+    if (cmd === 'countdown') {
+      const secs = Math.min(60, Math.max(1, interaction.options.getInteger('seconds')));
+      await interaction.reply(`⏳ Countdown started for **${secs} seconds**...`);
+      setTimeout(() => interaction.channel.send(`🔔 Time's up! (${secs}s finished)`).catch(() => {}), secs * 1000);
+      return;
+    }
+
+    if (cmd === 'afk') {
+      const reason = interaction.options.getString('reason') || 'AFK';
+      afkUsers.set(interaction.user.id, reason);
+      return interaction.reply(`💤 ${interaction.user} is now AFK: *${reason}*`);
+    }
+
+    if (cmd === 'qr') {
+      const encoded = encodeURIComponent(interaction.options.getString('data'));
+      const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encoded}`;
+      return interaction.reply({ embeds: [new EmbedBuilder().setTitle('📱 QR Code').setImage(qrUrl).setColor(0x5865F2)] });
+    }
+
+    if (cmd === 'shorten') {
+      return interaction.reply(`\`\`\`\n${interaction.options.getString('text')}\n\`\`\``);
+    }
+
+    if (cmd === 'jsonfmt') {
+      try {
+        const parsed = JSON.parse(interaction.options.getString('raw'));
+        return interaction.reply(`\`\`\`json\n${JSON.stringify(parsed, null, 2).slice(0, 1800)}\n\`\`\``);
+      } catch {
+        return interaction.reply({ content: '❌ Invalid JSON string.', ephemeral: true });
+      }
+    }
+
+    if (cmd === 'pinghost') {
+      const target = interaction.options.getString('url').trim();
+      const start = Date.now();
+      try {
+        const resp = await fetch(target.startsWith('http') ? target : `https://${target}`);
+        return interaction.reply(`🌐 **${target}** responded with status **${resp.status}** in **${Date.now() - start}ms**.`);
+      } catch {
+        return interaction.reply({ content: `❌ Could not reach **${target}**.`, ephemeral: true });
+      }
+    }
+
+    if (cmd === 'inviteinfo') {
+      const raw = interaction.options.getString('invite').trim().split('/').pop();
+      try {
+        const inv = await client.fetchInvite(raw);
+        return interaction.reply(`📨 Invite to **${inv.guild?.name || 'Server'}** | Members: **${inv.memberCount || 'N/A'}** | Expires: ${inv.expiresTimestamp ? `<t:${Math.floor(inv.expiresTimestamp / 1000)}:R>` : 'Never'}`);
+      } catch {
+        return interaction.reply({ content: '❌ Invalid or expired invite.', ephemeral: true });
+      }
+    }
+
+    if (cmd === 'threadcreate') {
+      const thread = await interaction.channel.threads.create({
+        name: interaction.options.getString('name').slice(0, 90),
+        autoArchiveDuration: 1440
+      });
+      return interaction.reply(`🧵 Created thread ${thread}`);
+    }
+
+    // Fun & Talk commands
+    const jokes = [
+      'Why do programmers prefer dark mode? Because light attracts bugs!',
+      'Why did the Discord bot go to therapy? It had too many unresolved promises!',
+      'What do you call a fake noodle? An impasta!',
+      'Why don\'t scientists trust atoms? Because they make up everything!'
+    ];
+    const facts = [
+      'Octopuses have three hearts and blue blood.',
+      'Honey never spoils—archaeologists found 3,000-year-old edible honey.',
+      'A day on Venus is longer than a year on Venus.',
+      'Bananas are berries, while strawberries are not.'
+    ];
+
     if (cmd === 'talk') {
       const mode = interaction.options.getString('mode') || 'joke';
       const prompt = interaction.options.getString('prompt');
-
-      const jokes = [
-        "Why do programmers prefer dark mode? Because light attracts bugs!",
-        "Why did the Discord bot go to therapy? It had too many unresolved promises!",
-        "What do you call a fake noodle? An impasta!",
-        "Why don't scientists trust atoms? Because they make up everything!",
-        "I told my computer I needed a break, and now it won't stop sending me Kit-Kat ads.",
-        "Why was the math book sad? Because it had too many problems."
-      ];
-
-      const facts = [
-        "Octopuses have three hearts and blue blood.",
-        "Honey never spoils—archaeologists have found 3,000-year-old honey in Egyptian tombs that is still edible.",
-        "A day on Venus is longer than a year on Venus.",
-        "Bananas are berries, while strawberries are not!"
-      ];
-
-      const chatReplies = [
-        "Hey! Ape Lounge systems are running at 100% power. Need help with anything?",
-        "I'm always awake watching the chat so you don't have to!",
-        "Pro tip: Use `/dashboard` if you ever want to tweak my settings!"
-      ];
-
-      if (prompt) {
-        return interaction.reply(`💬 **You:** "${prompt}"\n🤖 **Ape Lounge:** Sounds awesome! Also, here's a quick joke: *${jokes[Math.floor(Math.random() * jokes.length)]}*`);
-      }
-
-      if (mode === 'fact') {
-        return interaction.reply(`🧠 **Fun Fact:** ${facts[Math.floor(Math.random() * facts.length)]}`);
-      } else if (mode === 'chat') {
-        return interaction.reply(`🤖 ${chatReplies[Math.floor(Math.random() * chatReplies.length)]}`);
-      } else {
-        return interaction.reply(`😂 **Joke:** ${jokes[Math.floor(Math.random() * jokes.length)]}`);
-      }
+      if (prompt) return interaction.reply(`💬 **You:** "${prompt}"\n🤖 **Ape Lounge:** Got it! Here's a joke: *${jokes[Math.floor(Math.random() * jokes.length)]}*`);
+      if (mode === 'fact') return interaction.reply(`🧠 **Fun Fact:** ${facts[Math.floor(Math.random() * facts.length)]}`);
+      if (mode === 'chat') return interaction.reply('🤖 Ape Lounge online and ready! Need anything?');
+      return interaction.reply(`😂 **Joke:** ${jokes[Math.floor(Math.random() * jokes.length)]}`);
     }
 
-    // /8ball
+    if (cmd === 'joke') return interaction.reply(`😂 ${jokes[Math.floor(Math.random() * jokes.length)]}`);
+    if (cmd === 'fact') return interaction.reply(`🧠 ${facts[Math.floor(Math.random() * facts.length)]}`);
+    if (cmd === 'quote') {
+      const quotes = ['Small consistent steps beat big rare efforts.', 'Build first, polish fast.', 'Stay curious and keep shipping.'];
+      return interaction.reply(`✨ *"${quotes[Math.floor(Math.random() * quotes.length)]}"*`);
+    }
+    if (cmd === 'roast') {
+      const roasts = ['Your Wi-Fi has more packet loss than a broken sieve.', 'Even a calculator looks confused at your math sometimes.'];
+      return interaction.reply(`🔥 ${roasts[Math.floor(Math.random() * roasts.length)]}`);
+    }
+    if (cmd === 'compliment') {
+      const comps = ['Solid energy in the chat today!', 'You bring great ideas to the server.'];
+      return interaction.reply(`💖 ${comps[Math.floor(Math.random() * comps.length)]}`);
+    }
+    if (cmd === 'rate') return interaction.reply(`⭐ I rate **${interaction.options.getString('thing')}** a **${Math.floor(Math.random() * 11)}/10**!`);
+    if (cmd === 'ship') {
+      const u1 = interaction.options.getUser('user1');
+      const u2 = interaction.options.getUser('user2');
+      return interaction.reply(`💘 **${u1.username}** + **${u2.username}** = **${Math.floor(Math.random() * 101)}%** match!`);
+    }
+    if (cmd === 'trivia') {
+      return interaction.reply('❓ **Trivia:** Which planet is known as the Red Planet?\n||Answer: Mars||');
+    }
+    if (cmd === 'riddle') {
+      return interaction.reply('🧩 **Riddle:** What has keys that open no locks, space but no room, and you can enter without going inside?\n||Answer: A keyboard||');
+    }
+    if (cmd === 'emojify') {
+      const map = { a: '🇦', b: '🇧', c: '🇨', d: '🇩', e: '🇪', f: '🇫', g: '🇬', h: '🇭', i: '🇮', j: '🇯', k: '🇰', l: '🇱', m: '🇲', n: '🇳', o: '🇴', p: '🇵', q: '🇶', r: '🇷', s: '🇸', t: '🇹', u: '🇺', v: '🇻', w: '🇼', x: '🇽', y: '🇾', z: '🇿' };
+      const out = interaction.options.getString('text').toLowerCase().split('').map(ch => map[ch] || ch).join(' ');
+      return interaction.reply(out.slice(0, 1900));
+    }
+    if (cmd === 'clap') return interaction.reply(interaction.options.getString('text').trim().split(/\s+/).join(' 👏 '));
+    if (cmd === 'mock') {
+      const out = interaction.options.getString('text').split('').map((c, i) => (i % 2 ? c.toUpperCase() : c.toLowerCase())).join('');
+      return interaction.reply(out);
+    }
+    if (cmd === 'choose') {
+      const a = interaction.options.getString('a');
+      const b = interaction.options.getString('b');
+      return interaction.reply(`⚖️ Better choice: **${Math.random() < 0.5 ? a : b}**`);
+    }
+    if (cmd === 'fortune') {
+      const fortunes = ['A lucky surprise awaits you soon.', 'Great progress is coming your way.', 'Double-check your settings before deploying!'];
+      return interaction.reply(`🥠 *${fortunes[Math.floor(Math.random() * fortunes.length)]}*`);
+    }
+    if (cmd === 'slots') {
+      const syms = ['🍒', '🍋', '🔔', '💎', '🦍'];
+      const spin = [0, 1, 2].map(() => syms[Math.floor(Math.random() * syms.length)]);
+      const win = spin[0] === spin[1] && spin[1] === spin[2];
+      return interaction.reply(`🎰 [ ${spin.join(' | ')} ] — ${win ? '**JACKPOT!**' : 'Try again!'}`);
+    }
     if (cmd === '8ball') {
-      const question = interaction.options.getString('question');
-      const answers = ['Yes, definitely!', 'Without a doubt.', 'Ask again later.', 'Better not tell you now.', 'My sources say no.', 'Very doubtful.'];
-      return interaction.reply(`🎱 **Question:** ${question}\n**Answer:** ${answers[Math.floor(Math.random() * answers.length)]}`);
+      const ans = ['Yes, definitely!', 'Without a doubt.', 'Ask again later.', 'Better not tell you now.', 'My sources say no.'];
+      return interaction.reply(`🎱 **${interaction.options.getString('question')}** → *${ans[Math.floor(Math.random() * ans.length)]}*`);
     }
-
-    // /coinflip
-    if (cmd === 'coinflip') {
-      return interaction.reply(`🪙 The coin landed on **${Math.random() < 0.5 ? 'Heads' : 'Tails'}**!`);
-    }
-
-    // /roll
+    if (cmd === 'coinflip') return interaction.reply(`🪙 **${Math.random() < 0.5 ? 'Heads' : 'Tails'}**!`);
     if (cmd === 'roll') {
       const sides = Math.max(2, interaction.options.getInteger('sides') || 6);
-      const val = Math.floor(Math.random() * sides) + 1;
-      return interaction.reply(`🎲 You rolled a **${val}** (1-${sides})!`);
+      return interaction.reply(`🎲 Rolled **${Math.floor(Math.random() * sides) + 1}** (1-${sides})`);
+    }
+    if (cmd === 'rps') {
+      const userChoice = interaction.options.getString('choice');
+      const botChoice = ['rock', 'paper', 'scissors'][Math.floor(Math.random() * 3)];
+      let result = "It's a tie!";
+      if ((userChoice === 'rock' && botChoice === 'scissors') || (userChoice === 'paper' && botChoice === 'rock') || (userChoice === 'scissors' && botChoice === 'paper')) {
+        result = 'You win!';
+      } else if (userChoice !== botChoice) {
+        result = 'I win!';
+      }
+      return interaction.reply(`✊ You chose **${userChoice}**, I chose **${botChoice}** — **${result}**`);
     }
   }
 
-  // Buttons for Application Review
+  // Buttons for Application Review (Authorized roles only)
   if (interaction.isButton()) {
     const id = interaction.customId;
     if (id.startsWith('app_accept_') || id.startsWith('app_reject_')) {
-      if (!interaction.member.permissions.has(PermissionFlagsBits.ManageGuild)) {
-        return interaction.reply({ content: '❌ Only administrators can review applications.', ephemeral: true });
+      if (!hasAuthorizedRole(interaction.member)) {
+        return interaction.reply({
+          content: '🚫 Only **Co Owner, Owner, Staff, Control, or Kurixxa\'s Helper** can accept or reject applications.',
+          ephemeral: true
+        });
       }
       const accepted = id.startsWith('app_accept_');
       const applicantId = id.split('_')[2];
@@ -1269,20 +1766,11 @@ client.on('interactionCreate', async (interaction) => {
       if (!panel) return interaction.reply({ content: '❌ Panel not found.', ephemeral: true });
 
       const pairsStr = Object.entries(panel.roles || {}).map(([e, r]) => `${e} = ${r}`).join('\n');
-      const modal = new ModalBuilder()
-        .setCustomId(`rr_edit_modal_${msgId}`)
-        .setTitle('Edit Reaction Role Panel');
-
+      const modal = new ModalBuilder().setCustomId(`rr_edit_modal_${msgId}`).setTitle('Edit Reaction Role Panel');
       modal.addComponents(
-        new ActionRowBuilder().addComponents(
-          new TextInputBuilder().setCustomId('rr_title').setLabel('Title').setStyle(TextInputStyle.Short).setValue((panel.title || 'Choose Your Roles').slice(0, 100)).setRequired(true)
-        ),
-        new ActionRowBuilder().addComponents(
-          new TextInputBuilder().setCustomId('rr_desc').setLabel('Description').setStyle(TextInputStyle.Paragraph).setValue((panel.description || 'React below:').slice(0, 400)).setRequired(true)
-        ),
-        new ActionRowBuilder().addComponents(
-          new TextInputBuilder().setCustomId('rr_pairs').setLabel('Emoji = @Role or RoleID (one per line)').setStyle(TextInputStyle.Paragraph).setValue(pairsStr.slice(0, 1000)).setRequired(true)
-        )
+        new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('rr_title').setLabel('Title').setStyle(TextInputStyle.Short).setValue((panel.title || 'Choose Your Roles').slice(0, 100)).setRequired(true)),
+        new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('rr_desc').setLabel('Description').setStyle(TextInputStyle.Paragraph).setValue((panel.description || 'React below:').slice(0, 400)).setRequired(true)),
+        new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('rr_pairs').setLabel('Emoji = @Role or RoleID (one per line)').setStyle(TextInputStyle.Paragraph).setValue(pairsStr.slice(0, 1000)).setRequired(true))
       );
       return interaction.showModal(modal);
     }
@@ -1315,7 +1803,6 @@ client.on('interactionCreate', async (interaction) => {
       const pairsRaw = interaction.fields.getTextInputValue('rr_pairs');
 
       const { roleMap, lines } = parseRolePairs(interaction.guild, pairsRaw);
-
       if (Object.keys(roleMap).length === 0) {
         return interaction.reply({ content: '❌ No valid roles found. Use `Emoji = @RoleName` or `Emoji = RoleID`.', ephemeral: true });
       }
@@ -1329,30 +1816,16 @@ client.on('interactionCreate', async (interaction) => {
         if (!targetMsg) return interaction.reply({ content: '❌ Could not find that reaction role message.', ephemeral: true });
 
         await targetMsg.edit({ embeds: [embed] });
-        cfg.reactionRoles[targetMsgId] = {
-          channelId: targetChannel.id,
-          title,
-          description: desc,
-          roles: roleMap
-        };
+        cfg.reactionRoles[targetMsgId] = { channelId: targetChannel.id, title, description: desc, roles: roleMap };
         saveDB(db);
-        for (const e of Object.keys(roleMap)) {
-          await enqueueRoleAction(() => targetMsg.react(e));
-        }
+        for (const e of Object.keys(roleMap)) await enqueueRoleAction(() => targetMsg.react(e));
         return interaction.reply({ content: '✅ Reaction role panel updated!', ephemeral: true });
       } else {
         const sentMsg = await interaction.channel.send({ embeds: [embed] });
-        cfg.reactionRoles[sentMsg.id] = {
-          channelId: interaction.channel.id,
-          title,
-          description: desc,
-          roles: roleMap
-        };
+        cfg.reactionRoles[sentMsg.id] = { channelId: interaction.channel.id, title, description: desc, roles: roleMap };
         saveDB(db);
-        for (const e of Object.keys(roleMap)) {
-          await enqueueRoleAction(() => sentMsg.react(e));
-        }
-        return interaction.reply({ content: '✅ Reaction role panel created and ready for members!', ephemeral: true });
+        for (const e of Object.keys(roleMap)) await enqueueRoleAction(() => sentMsg.react(e));
+        return interaction.reply({ content: '✅ Reaction role panel created!', ephemeral: true });
       }
     }
 
@@ -1384,7 +1857,7 @@ client.on('interactionCreate', async (interaction) => {
 });
 
 // ==========================================
-// REACTION ROLES LISTENER (QUEUED + NORMALIZED)
+// REACTION ROLES LISTENER
 // ==========================================
 async function handleReaction(reaction, user, add) {
   if (user.bot || !reaction.message.guild) return;
@@ -1406,11 +1879,8 @@ async function handleReaction(reaction, user, add) {
     const member = await reaction.message.guild.members.fetch(user.id);
     if (!member) return;
 
-    if (add) {
-      await member.roles.add(roleId);
-    } else {
-      await member.roles.remove(roleId);
-    }
+    if (add) await member.roles.add(roleId);
+    else await member.roles.remove(roleId);
   });
 }
 
