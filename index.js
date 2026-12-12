@@ -30,6 +30,55 @@ if (!TOKEN || !CLIENT_ID) {
 }
 
 // ==========================================
+// EMOJI NORMALIZER & ROLE QUEUE (ANTI-BUG)
+// ==========================================
+function normalizeEmoji(raw) {
+  if (!raw) return '';
+  return String(raw).replace(/\uFE0F/g, '').trim();
+}
+
+const roleQueue = [];
+let processingQueue = false;
+
+function enqueueRoleAction(taskFn) {
+  return new Promise((resolve) => {
+    roleQueue.push({ taskFn, resolve });
+    drainRoleQueue();
+  });
+}
+
+async function drainRoleQueue() {
+  if (processingQueue) return;
+  processingQueue = true;
+
+  while (roleQueue.length > 0) {
+    const { taskFn, resolve } = roleQueue.shift();
+    let success = false;
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        await taskFn();
+        success = true;
+        break;
+      } catch (err) {
+        const waitMs = err?.retryAfter ? Number(err.retryAfter) * 1000 + 250 : attempt * 450;
+        if (attempt < 3) {
+          await new Promise(r => setTimeout(r, waitMs));
+        } else {
+          console.error('Role action failed after retries:', err?.message || err);
+        }
+      }
+    }
+
+    // Small pacing delay so Discord never rate-limits bulk reactions
+    await new Promise(r => setTimeout(r, 180));
+    resolve(success);
+  }
+
+  processingQueue = false;
+}
+
+// ==========================================
 // LIGHTWEIGHT JSON DATABASE
 // ==========================================
 const DB_FILE = './data.json';
@@ -84,26 +133,67 @@ function getGuildConfig(db, guildId) {
         }
       },
       warns: {},
+      // Structure per msgId: { channelId, title, description, roles: { [normalizedEmoji]: roleId } }
       reactionRoles: {}
     };
     saveDB(db);
+  } else {
+    // Migrate older reactionRoles format if needed
+    const rr = db.guilds[guildId].reactionRoles || {};
+    for (const [msgId, val] of Object.entries(rr)) {
+      if (val && !val.roles) {
+        rr[msgId] = {
+          channelId: null,
+          title: 'Choose Your Roles',
+          description: 'React below to automatically receive your roles:',
+          roles: val
+        };
+      }
+    }
   }
   return db.guilds[guildId];
 }
 
+function resolveRoleFromInput(guild, roleRaw) {
+  if (!roleRaw) return null;
+  const clean = String(roleRaw).trim().replace(/^@/, '').replace(/[<@&>]/g, '');
+  return (
+    guild.roles.cache.get(clean) ||
+    guild.roles.cache.find(r => r.name.toLowerCase() === clean.toLowerCase()) ||
+    null
+  );
+}
+
+function parseRolePairs(guild, pairsText) {
+  const roleMap = {};
+  const lines = [];
+
+  for (const rawLine of String(pairsText || '').split('\n')) {
+    if (!rawLine.includes('=')) continue;
+    const [emojiRaw, roleRaw] = rawLine.split('=').map(s => s.trim());
+    const normEmoji = normalizeEmoji(emojiRaw);
+    const role = resolveRoleFromInput(guild, roleRaw);
+    if (normEmoji && role) {
+      roleMap[normEmoji] = role.id;
+      lines.push(`${emojiRaw} -> ${role}`);
+    }
+  }
+
+  return { roleMap, lines };
+}
+
 // ==========================================
-// SLASH COMMANDS (30+ COMMANDS IN ENGLISH)
+// SLASH COMMANDS (IN ENGLISH)
 // ==========================================
 const commandBuilders = [
-  // Core & Systems
   new SlashCommandBuilder()
     .setName('dashboard')
-    .setDescription('Get the link to the Web App Dashboard to configure the entire bot')
+    .setDescription('Open the Web App Dashboard to configure the entire bot')
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
 
   new SlashCommandBuilder()
     .setName('reaction-roles')
-    .setDescription('Create a reaction role panel without needing a message ID')
+    .setDescription('Create a reaction role panel in this channel')
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageRoles)
     .addStringOption(opt =>
       opt.setName('template')
@@ -118,19 +208,14 @@ const commandBuilders = [
 
   new SlashCommandBuilder()
     .setName('edit-reaction-roles')
-    .setDescription('Edit an existing reaction role message')
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageRoles)
-    .addStringOption(opt =>
-      opt.setName('message_id')
-        .setDescription('The ID of the reaction role message to edit')
-        .setRequired(true)
-    ),
+    .setDescription('Pick and edit a reaction role panel from this channel')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageRoles),
 
   new SlashCommandBuilder()
     .setName('apply')
     .setDescription('Submit an application (Staff, Beta Tester, etc.)'),
 
-  // Moderation (12 commands)
+  // Moderation
   new SlashCommandBuilder()
     .setName('ban')
     .setDescription('Ban a member from the server')
@@ -220,7 +305,7 @@ const commandBuilders = [
     .addUserOption(opt => opt.setName('user').setDescription('Target member').setRequired(true))
     .addRoleOption(opt => opt.setName('role').setDescription('Role to toggle').setRequired(true)),
 
-  // Utility & Community (12 commands)
+  // Utility
   new SlashCommandBuilder().setName('help').setDescription('Show all available bot commands'),
   new SlashCommandBuilder().setName('ping').setDescription('Check bot latency and API response time'),
   new SlashCommandBuilder().setName('serverinfo').setDescription('Display information about this server'),
@@ -269,7 +354,7 @@ const commandBuilders = [
     .setName('snipe')
     .setDescription('View the last deleted message in this channel'),
 
-  // Fun & Talk (4 commands)
+  // Fun & Talk
   new SlashCommandBuilder()
     .setName('talk')
     .setDescription('Chat with the bot, get a joke, or hear a random fun fact')
@@ -338,13 +423,17 @@ client.once('ready', async () => {
 });
 
 // ==========================================
-// WEB APP DASHBOARD (EXPRESS SERVER)
+// IMPROVED WEB APP DASHBOARD (EXPRESS)
 // ==========================================
 const app = express();
 app.use(express.urlencoded({ extended: true }));
 app.use(express.json());
 
 function renderDashboardHTML(guild, cfg, msg = '') {
+  const rrCount = Object.keys(cfg.reactionRoles || {}).length;
+  const appCount = Object.keys(cfg.applications?.templates || {}).length;
+  const activeCmdCount = allCommandNames.filter(n => n !== 'dashboard' && !cfg.disabledCommands.includes(n)).length;
+
   const cmdCheckboxes = allCommandNames
     .filter(n => n !== 'dashboard')
     .map(name => {
@@ -356,32 +445,44 @@ function renderDashboardHTML(guild, cfg, msg = '') {
   const appCards = Object.entries(cfg.applications.templates)
     .map(([key, tpl]) => `
       <div class="subcard">
-        <strong>${tpl.label}</strong> (<code>${key}</code>)
-        <p>${tpl.questions.join(' | ')}</p>
-        <form method="POST" action="/guild/${guild.id}/delete-app" style="margin-top:6px;">
-          <input type="hidden" name="pass" value="${DASHBOARD_PASS}">
-          <input type="hidden" name="key" value="${key}">
-          <button type="submit" class="btn-danger">Delete Role</button>
-        </form>
+        <div class="row-between">
+          <div>
+            <strong>${tpl.label}</strong> <span class="badge">${key}</span>
+            <p class="muted">${tpl.questions.join(' • ')}</p>
+          </div>
+          <form method="POST" action="/guild/${guild.id}/delete-app">
+            <input type="hidden" name="pass" value="${DASHBOARD_PASS}">
+            <input type="hidden" name="key" value="${key}">
+            <button type="submit" class="btn-danger">Delete</button>
+          </form>
+        </div>
       </div>
     `)
     .join('');
 
   const rrCards = Object.entries(cfg.reactionRoles)
-    .map(([msgId, map]) => {
-      const pairsStr = Object.entries(map).map(([e, r]) => `${e} = ${r}`).join('\n');
+    .map(([msgId, data]) => {
+      const pairsStr = Object.entries(data.roles || {}).map(([e, r]) => `${e} = ${r}`).join('\n');
+      const chName = data.channelId ? `#${guild.channels.cache.get(data.channelId)?.name || data.channelId}` : 'Any channel';
       return `
         <form method="POST" action="/guild/${guild.id}/edit-rr" class="subcard">
           <input type="hidden" name="pass" value="${DASHBOARD_PASS}">
           <input type="hidden" name="msgId" value="${msgId}">
-          <label>Message ID: <code>${msgId}</code></label>
-          <input type="text" name="title" placeholder="New Title (optional)">
+          <div class="row-between">
+            <strong>${data.title || 'Reaction Roles'}</strong>
+            <span class="badge">${chName} • ID ${msgId}</span>
+          </div>
+          <label>Panel Title</label>
+          <input type="text" name="title" value="${(data.title || '').replace(/"/g, '&quot;')}">
+          <label>Description</label>
+          <input type="text" name="desc" value="${(data.description || '').replace(/"/g, '&quot;')}">
+          <label>Emoji = RoleID or @RoleName (one per line)</label>
           <textarea name="pairs" rows="3">${pairsStr}</textarea>
-          <button type="submit">Update Reaction Roles</button>
+          <button type="submit">Save & Sync Panel</button>
         </form>
       `;
     })
-    .join('') || '<p>No reaction role panels created yet.</p>';
+    .join('') || '<p class="muted">No reaction role panels created yet. Use /reaction-roles in Discord.</p>';
 
   const channelsOptions = guild.channels.cache
     .filter(c => c.isTextBased() && !c.isThread())
@@ -393,35 +494,60 @@ function renderDashboardHTML(guild, cfg, msg = '') {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${guild.name} - Ape Lounge Dashboard</title>
+  <title>${guild.name} • Ape Lounge Dashboard</title>
   <style>
-    body { font-family: system-ui, sans-serif; background: #0f1117; color: #e6e8f0; margin: 0; padding: 16px; }
-    .container { max-width: 720px; margin: auto; }
-    h1, h2 { color: #7289da; }
-    .card { background: #181b24; border: 1px solid #2a2f3d; border-radius: 12px; padding: 16px; margin-bottom: 16px; }
-    .subcard { background: #12141c; border: 1px solid #252a36; border-radius: 8px; padding: 12px; margin-bottom: 10px; }
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0b0d13; color: #eef1f8; margin: 0; padding: 16px; }
+    .container { max-width: 780px; margin: auto; }
+    .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
+    h1 { margin: 0; font-size: 22px; color: #8ea1ff; }
+    h2 { margin: 0 0 12px; font-size: 18px; color: #fff; }
+    h3 { margin: 14px 0 8px; font-size: 15px; color: #c7d0f0; }
+    .muted { color: #9aa3bd; font-size: 13px; margin: 4px 0 0; }
+    .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 16px; }
+    .stat { background: #151924; border: 1px solid #262d40; border-radius: 10px; padding: 12px; text-align: center; }
+    .stat strong { display: block; font-size: 20px; color: #8ea1ff; }
+    .stat span { font-size: 12px; color: #9aa3bd; }
+    .card { background: #151924; border: 1px solid #262d40; border-radius: 14px; padding: 16px; margin-bottom: 16px; }
+    .subcard { background: #10131c; border: 1px solid #222838; border-radius: 10px; padding: 12px; margin-bottom: 12px; }
+    .row-between { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .badge { background: #22293d; color: #b8c4e8; padding: 3px 8px; border-radius: 6px; font-size: 11px; }
     input[type=text], input[type=number], textarea, select {
-      width: 100%; box-sizing: border-box; background: #0d0f14; color: #fff;
-      border: 1px solid #333a4a; border-radius: 8px; padding: 10px; margin: 6px 0 12px;
+      width: 100%; background: #0b0e15; color: #fff;
+      border: 1px solid #2f374d; border-radius: 8px; padding: 10px; margin: 6px 0 12px; font-size: 14px;
     }
-    button { background: #5865F2; color: #fff; border: none; border-radius: 8px; padding: 10px 16px; font-weight: 600; cursor: pointer; }
-    .btn-danger { background: #ed4245; padding: 6px 12px; font-size: 13px; }
-    .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
-    .chip { background: #12141c; border: 1px solid #2c3242; padding: 6px 10px; border-radius: 20px; font-size: 13px; }
-    .banner { background: #23a55a; color: #fff; padding: 10px; border-radius: 8px; margin-bottom: 12px; }
+    button { background: #5865F2; color: #fff; border: none; border-radius: 8px; padding: 10px 16px; font-weight: 600; cursor: pointer; font-size: 14px; }
+    button:hover { background: #4752c4; }
+    .btn-danger { background: #da373c; padding: 6px 12px; font-size: 12px; }
+    .btn-ghost { background: #23293a; color: #dce3f7; text-decoration: none; padding: 8px 12px; border-radius: 8px; font-size: 13px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+    .chip { background: #10131c; border: 1px solid #2a3247; padding: 6px 10px; border-radius: 20px; font-size: 13px; cursor: pointer; }
+    .banner { background: #1d7a46; color: #fff; padding: 12px 14px; border-radius: 10px; margin-bottom: 14px; font-weight: 500; }
   </style>
 </head>
 <body>
   <div class="container">
-    <h1>Ape Lounge Web Dashboard</h1>
-    <p>Server: <strong>${guild.name}</strong></p>
-    ${msg ? `<div class="banner">${msg}</div>` : ''}
+    <div class="header">
+      <div>
+        <h1>🦍 Ape Lounge Control Center</h1>
+        <p class="muted">Server: <strong>${guild.name}</strong> • ID: <code>${guild.id}</code></p>
+      </div>
+      <a class="btn-ghost" href="/guild/${guild.id}?pass=${encodeURIComponent(DASHBOARD_PASS)}">↻ Refresh</a>
+    </div>
+
+    ${msg ? `<div class="banner">✅ ${msg}</div>` : ''}
+
+    <div class="stats">
+      <div class="stat"><strong>${rrCount}</strong><span>Reaction Panels</span></div>
+      <div class="stat"><strong>${appCount}</strong><span>Application Roles</span></div>
+      <div class="stat"><strong>${activeCmdCount}</strong><span>Active Commands</span></div>
+    </div>
 
     <div class="card">
-      <h2>Auto-Mod Settings</h2>
+      <h2>🛡️ Auto-Moderation</h2>
       <form method="POST" action="/guild/${guild.id}/automod">
         <input type="hidden" name="pass" value="${DASHBOARD_PASS}">
-        <label><input type="checkbox" name="enabled" ${cfg.automod.enabled ? 'checked' : ''}> Enable Auto-Mod (1st offense DM warning -> 2nd offense Timeout + Warn)</label><br><br>
+        <label><input type="checkbox" name="enabled" ${cfg.automod.enabled ? 'checked' : ''}> Enable Auto-Mod (1st offense DM warning → 2nd offense Timeout + Warn)</label><br><br>
         <label>Timeout Duration (minutes)</label>
         <input type="number" name="timeoutMinutes" value="${cfg.automod.timeoutMinutes}" min="1" max="10080">
         <label>Banned Words (comma separated)</label>
@@ -431,7 +557,7 @@ function renderDashboardHTML(guild, cfg, msg = '') {
     </div>
 
     <div class="card">
-      <h2>Applications (/apply)</h2>
+      <h2>📝 Applications (/apply)</h2>
       <form method="POST" action="/guild/${guild.id}/apps-settings">
         <input type="hidden" name="pass" value="${DASHBOARD_PASS}">
         <label><input type="checkbox" name="open" ${cfg.applications.open ? 'checked' : ''}> Applications OPEN</label><br><br>
@@ -439,7 +565,6 @@ function renderDashboardHTML(guild, cfg, msg = '') {
         <select name="reviewChannelId">${channelsOptions}</select>
         <button type="submit">Save Application Settings</button>
       </form>
-      <hr style="border-color:#2a2f3d;margin:16px 0;">
       <h3>Existing Application Roles</h3>
       ${appCards}
       <h3>Add / Edit Application Role</h3>
@@ -453,12 +578,12 @@ function renderDashboardHTML(guild, cfg, msg = '') {
     </div>
 
     <div class="card">
-      <h2>Edit Reaction Roles</h2>
+      <h2>🎭 Reaction Role Panels</h2>
       ${rrCards}
     </div>
 
     <div class="card">
-      <h2>Toggle Commands</h2>
+      <h2>🎛️ Command Toggles</h2>
       <form method="POST" action="/guild/${guild.id}/commands">
         <input type="hidden" name="pass" value="${DASHBOARD_PASS}">
         <div class="chips">${cmdCheckboxes}</div>
@@ -472,10 +597,10 @@ function renderDashboardHTML(guild, cfg, msg = '') {
 
 app.get('/', (req, res) => {
   const guildsList = client.guilds.cache
-    .map(g => `<li><a style="color:#7289da" href="/guild/${g.id}">${g.name}</a></li>`)
+    .map(g => `<li><a style="color:#8ea1ff" href="/guild/${g.id}?pass=${encodeURIComponent(DASHBOARD_PASS)}">${g.name}</a></li>`)
     .join('');
-  res.send(`<html><body style="background:#0f1117;color:#fff;font-family:sans-serif;padding:20px;">
-    <h2>Ape Lounge Dashboard</h2>
+  res.send(`<html><body style="background:#0b0d13;color:#fff;font-family:sans-serif;padding:24px;">
+    <h2>🦍 Ape Lounge Dashboard</h2>
     <p>Select a server or use <code>/dashboard</code> in Discord:</p>
     <ul>${guildsList || '<li>Bot is not in any server yet.</li>'}</ul>
   </body></html>`);
@@ -485,11 +610,11 @@ app.get('/guild/:id', (req, res) => {
   const guild = client.guilds.cache.get(req.params.id);
   if (!guild) return res.status(404).send('Server not found.');
   if (req.query.pass !== DASHBOARD_PASS) {
-    return res.send(`<html><body style="background:#0f1117;color:#fff;font-family:sans-serif;padding:20px;">
+    return res.send(`<html><body style="background:#0b0d13;color:#fff;font-family:sans-serif;padding:24px;">
       <h2>Login to ${guild.name} Dashboard</h2>
       <form method="GET">
-        <input type="password" name="pass" placeholder="Dashboard Password" style="padding:10px;border-radius:6px;">
-        <button type="submit" style="padding:10px 16px;background:#5865F2;color:#fff;border:none;border-radius:6px;">Enter</button>
+        <input type="password" name="pass" placeholder="Dashboard Password" style="padding:10px;border-radius:8px;border:1px solid #333;background:#151924;color:#fff;">
+        <button type="submit" style="padding:10px 16px;background:#5865F2;color:#fff;border:none;border-radius:8px;">Enter</button>
       </form>
     </body></html>`);
   }
@@ -507,7 +632,7 @@ app.post('/guild/:id/automod', (req, res) => {
   cfg.automod.timeoutMinutes = Math.max(1, parseInt(req.body.timeoutMinutes, 10) || 10);
   cfg.automod.badWords = (req.body.badWords || '').split(',').map(w => w.trim().toLowerCase()).filter(Boolean);
   saveDB(db);
-  res.send(renderDashboardHTML(guild, cfg, 'Auto-Mod updated!'));
+  res.send(renderDashboardHTML(guild, cfg, 'Auto-Mod settings updated!'));
 });
 
 app.post('/guild/:id/apps-settings', (req, res) => {
@@ -563,40 +688,39 @@ app.post('/guild/:id/edit-rr', async (req, res) => {
   const guild = client.guilds.cache.get(req.params.id);
   const db = loadDB();
   const cfg = getGuildConfig(db, guild.id);
-  const { msgId, title, pairs } = req.body;
+  const { msgId, title, desc, pairs } = req.body;
+  const currentPanel = cfg.reactionRoles[msgId] || {};
+  const { roleMap, lines } = parseRolePairs(guild, pairs);
 
-  const newMap = {};
-  const lines = [];
-  for (const line of (pairs || '').split('\n')) {
-    if (!line.includes('=')) continue;
-    const [emoji, roleRaw] = line.split('=').map(s => s.trim());
-    const clean = roleRaw.replace(/^@/, '').replace(/[<@&>]/g, '');
-    const role = guild.roles.cache.get(clean) || guild.roles.cache.find(r => r.name.toLowerCase() === clean.toLowerCase());
-    if (emoji && role) {
-      newMap[emoji] = role.id;
-      lines.push(`${emoji} -> ${role}`);
-    }
-  }
+  if (Object.keys(roleMap).length > 0) {
+    const newTitle = (title || '').trim() || currentPanel.title || 'Choose Your Roles';
+    const newDesc = (desc || '').trim() || currentPanel.description || 'React below to automatically receive your roles:';
 
-  if (Object.keys(newMap).length > 0) {
-    cfg.reactionRoles[msgId] = newMap;
+    cfg.reactionRoles[msgId] = {
+      channelId: currentPanel.channelId || null,
+      title: newTitle,
+      description: newDesc,
+      roles: roleMap
+    };
     saveDB(db);
+
     for (const ch of guild.channels.cache.values()) {
       if (!ch.isTextBased()) continue;
       const targetMsg = await ch.messages.fetch(msgId).catch(() => null);
       if (targetMsg) {
-        const oldEmbed = targetMsg.embeds[0];
         const updatedEmbed = new EmbedBuilder()
-          .setTitle(title?.trim() || oldEmbed?.title || 'Reaction Roles')
-          .setDescription(`React below to get your roles:\n\n${lines.join('\n')}`)
+          .setTitle(newTitle)
+          .setDescription(`${newDesc}\n\n${lines.join('\n')}`)
           .setColor(0x5865F2);
         await targetMsg.edit({ embeds: [updatedEmbed] }).catch(() => {});
-        for (const e of Object.keys(newMap)) await targetMsg.react(e).catch(() => {});
+        for (const e of Object.keys(roleMap)) {
+          await enqueueRoleAction(() => targetMsg.react(e));
+        }
         break;
       }
     }
   }
-  res.send(renderDashboardHTML(guild, cfg, 'Reaction Roles updated!'));
+  res.send(renderDashboardHTML(guild, cfg, 'Reaction Roles updated and synced!'));
 });
 
 app.listen(PORT, () => console.log(`Web Dashboard running on port ${PORT}`));
@@ -698,15 +822,14 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply({ content: `🔴 The command \`/${cmd}\` is currently disabled in the Web Dashboard.`, ephemeral: true });
     }
 
-    // /dashboard -> Opens Web App Link
+    // /dashboard
     if (cmd === 'dashboard') {
       const link = `${DASHBOARD_URL}/guild/${interaction.guild.id}?pass=${encodeURIComponent(DASHBOARD_PASS)}`;
       const embed = new EmbedBuilder()
         .setTitle('🌐 Ape Lounge Web App Dashboard')
         .setColor(0x5865F2)
         .setDescription(
-          'Click the button below to open the external Web App where you can configure Auto-Mod, Applications, Reaction Roles, and toggle all commands.\n\n' +
-          `> **Note:** Make sure your Railway service has a **Public Domain** generated in *Settings -> Networking* so the link opens externally.`
+          'Click the button below to open the Web App where you can configure Auto-Mod, Applications, Reaction Roles, and toggle all commands.'
         );
 
       const row = new ActionRowBuilder().addComponents(
@@ -745,21 +868,36 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.showModal(modal);
     }
 
-    // /edit-reaction-roles
+    // /edit-reaction-roles -> Lists panels in THIS channel without needing message ID
     if (cmd === 'edit-reaction-roles') {
-      const msgId = interaction.options.getString('message_id').trim();
-      const existing = cfg.reactionRoles[msgId];
-      if (!existing) {
-        return interaction.reply({ content: '❌ No reaction role panel found with that Message ID.', ephemeral: true });
+      const channelPanels = Object.entries(cfg.reactionRoles).filter(([msgId, data]) => {
+        if (data.channelId) return data.channelId === interaction.channel.id;
+        return interaction.channel.messages.cache.has(msgId);
+      });
+
+      if (channelPanels.length === 0) {
+        return interaction.reply({
+          content: '❌ No reaction role panels created with `/reaction-roles` were found in this channel.',
+          ephemeral: true
+        });
       }
-      const pairsStr = Object.entries(existing).map(([e, r]) => `${e} = ${r}`).join('\n');
-      const modal = new ModalBuilder().setCustomId(`rr_edit_modal_${msgId}`).setTitle('Edit Reaction Roles');
-      modal.addComponents(
-        new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('rr_title').setLabel('New Title').setStyle(TextInputStyle.Short).setValue('Updated Roles').setRequired(true)),
-        new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('rr_desc').setLabel('New Description').setStyle(TextInputStyle.Paragraph).setValue('React below to receive your roles:').setRequired(true)),
-        new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('rr_pairs').setLabel('Emoji = @Role or RoleID (one per line)').setStyle(TextInputStyle.Paragraph).setValue(pairsStr).setRequired(true))
-      );
-      return interaction.showModal(modal);
+
+      const menu = new StringSelectMenuBuilder()
+        .setCustomId('rr_pick_panel_to_edit')
+        .setPlaceholder('Choose a reaction role panel from this channel...')
+        .addOptions(
+          channelPanels.slice(0, 25).map(([msgId, data]) => ({
+            label: (data.title || 'Reaction Roles').slice(0, 90),
+            description: `${Object.keys(data.roles || {}).length} role(s) • Panel`,
+            value: msgId
+          }))
+        );
+
+      return interaction.reply({
+        content: '✏️ Select which reaction role panel in this channel you want to edit:',
+        components: [new ActionRowBuilder().addComponents(menu)],
+        ephemeral: true
+      });
     }
 
     // /apply
@@ -1036,7 +1174,7 @@ client.on('interactionCreate', async (interaction) => {
       });
     }
 
-    // /talk (Jokes, Fun Facts & Chat)
+    // /talk
     if (cmd === 'talk') {
       const mode = interaction.options.getString('mode') || 'joke';
       const prompt = interaction.options.getString('prompt');
@@ -1123,67 +1261,98 @@ client.on('interactionCreate', async (interaction) => {
     }
   }
 
-  // Select Menu for /apply
-  if (interaction.isStringSelectMenu() && interaction.customId === 'apply_select_role') {
-    const key = interaction.values[0];
-    const tpl = cfg.applications.templates[key];
-    if (!tpl) return interaction.reply({ content: '❌ That role no longer exists.', ephemeral: true });
+  // Select Menus
+  if (interaction.isStringSelectMenu()) {
+    if (interaction.customId === 'rr_pick_panel_to_edit') {
+      const msgId = interaction.values[0];
+      const panel = cfg.reactionRoles[msgId];
+      if (!panel) return interaction.reply({ content: '❌ Panel not found.', ephemeral: true });
 
-    const modal = new ModalBuilder().setCustomId(`submit_apply_${key}`).setTitle(`Apply: ${tpl.label}`.slice(0, 45));
-    tpl.questions.slice(0, 5).forEach((q, idx) => {
+      const pairsStr = Object.entries(panel.roles || {}).map(([e, r]) => `${e} = ${r}`).join('\n');
+      const modal = new ModalBuilder()
+        .setCustomId(`rr_edit_modal_${msgId}`)
+        .setTitle('Edit Reaction Role Panel');
+
       modal.addComponents(
         new ActionRowBuilder().addComponents(
-          new TextInputBuilder().setCustomId(`q_${idx}`).setLabel(q.slice(0, 45)).setStyle(TextInputStyle.Paragraph).setRequired(true)
+          new TextInputBuilder().setCustomId('rr_title').setLabel('Title').setStyle(TextInputStyle.Short).setValue((panel.title || 'Choose Your Roles').slice(0, 100)).setRequired(true)
+        ),
+        new ActionRowBuilder().addComponents(
+          new TextInputBuilder().setCustomId('rr_desc').setLabel('Description').setStyle(TextInputStyle.Paragraph).setValue((panel.description || 'React below:').slice(0, 400)).setRequired(true)
+        ),
+        new ActionRowBuilder().addComponents(
+          new TextInputBuilder().setCustomId('rr_pairs').setLabel('Emoji = @Role or RoleID (one per line)').setStyle(TextInputStyle.Paragraph).setValue(pairsStr.slice(0, 1000)).setRequired(true)
         )
       );
-    });
-    return interaction.showModal(modal);
+      return interaction.showModal(modal);
+    }
+
+    if (interaction.customId === 'apply_select_role') {
+      const key = interaction.values[0];
+      const tpl = cfg.applications.templates[key];
+      if (!tpl) return interaction.reply({ content: '❌ That role no longer exists.', ephemeral: true });
+
+      const modal = new ModalBuilder().setCustomId(`submit_apply_${key}`).setTitle(`Apply: ${tpl.label}`.slice(0, 45));
+      tpl.questions.slice(0, 5).forEach((q, idx) => {
+        modal.addComponents(
+          new ActionRowBuilder().addComponents(
+            new TextInputBuilder().setCustomId(`q_${idx}`).setLabel(q.slice(0, 45)).setStyle(TextInputStyle.Paragraph).setRequired(true)
+          )
+        );
+      });
+      return interaction.showModal(modal);
+    }
   }
 
-  // Modals (Create Reaction Roles, Edit Reaction Roles, Submit Application)
+  // Modals
   if (interaction.isModalSubmit()) {
     if (interaction.customId === 'rr_create_modal' || interaction.customId.startsWith('rr_edit_modal_')) {
       const isEdit = interaction.customId.startsWith('rr_edit_modal_');
       const targetMsgId = isEdit ? interaction.customId.replace('rr_edit_modal_', '') : null;
 
-      const title = interaction.fields.getTextInputValue('rr_title');
-      const desc = interaction.fields.getTextInputValue('rr_desc');
-      const pairsRaw = interaction.fields.getTextInputValue('rr_pairs').split('\n');
+      const title = interaction.fields.getTextInputValue('rr_title').trim();
+      const desc = interaction.fields.getTextInputValue('rr_desc').trim();
+      const pairsRaw = interaction.fields.getTextInputValue('rr_pairs');
 
-      const roleMappings = {};
-      const lines = [];
+      const { roleMap, lines } = parseRolePairs(interaction.guild, pairsRaw);
 
-      for (const line of pairsRaw) {
-        if (!line.includes('=')) continue;
-        const [emojiPart, rolePart] = line.split('=').map(s => s.trim());
-        const clean = rolePart.replace(/^@/, '').replace(/[<@&>]/g, '');
-        const role = interaction.guild.roles.cache.get(clean) || interaction.guild.roles.cache.find(r => r.name.toLowerCase() === clean.toLowerCase());
-        if (role && emojiPart) {
-          roleMappings[emojiPart] = role.id;
-          lines.push(`${emojiPart} -> ${role}`);
-        }
-      }
-
-      if (Object.keys(roleMappings).length === 0) {
+      if (Object.keys(roleMap).length === 0) {
         return interaction.reply({ content: '❌ No valid roles found. Use `Emoji = @RoleName` or `Emoji = RoleID`.', ephemeral: true });
       }
 
       const embed = new EmbedBuilder().setTitle(title).setDescription(`${desc}\n\n${lines.join('\n')}`).setColor(0x5865F2);
 
       if (isEdit) {
-        const targetMsg = await interaction.channel.messages.fetch(targetMsgId).catch(() => null);
-        if (!targetMsg) return interaction.reply({ content: '❌ Run this command in the same channel as that reaction role message.', ephemeral: true });
+        const oldPanel = cfg.reactionRoles[targetMsgId] || {};
+        const targetChannel = oldPanel.channelId ? interaction.guild.channels.cache.get(oldPanel.channelId) : interaction.channel;
+        const targetMsg = targetChannel ? await targetChannel.messages.fetch(targetMsgId).catch(() => null) : null;
+        if (!targetMsg) return interaction.reply({ content: '❌ Could not find that reaction role message.', ephemeral: true });
+
         await targetMsg.edit({ embeds: [embed] });
-        cfg.reactionRoles[targetMsgId] = roleMappings;
+        cfg.reactionRoles[targetMsgId] = {
+          channelId: targetChannel.id,
+          title,
+          description: desc,
+          roles: roleMap
+        };
         saveDB(db);
-        for (const e of Object.keys(roleMappings)) await targetMsg.react(e).catch(() => {});
+        for (const e of Object.keys(roleMap)) {
+          await enqueueRoleAction(() => targetMsg.react(e));
+        }
         return interaction.reply({ content: '✅ Reaction role panel updated!', ephemeral: true });
       } else {
         const sentMsg = await interaction.channel.send({ embeds: [embed] });
-        cfg.reactionRoles[sentMsg.id] = roleMappings;
+        cfg.reactionRoles[sentMsg.id] = {
+          channelId: interaction.channel.id,
+          title,
+          description: desc,
+          roles: roleMap
+        };
         saveDB(db);
-        for (const e of Object.keys(roleMappings)) await sentMsg.react(e).catch(() => {});
-        return interaction.reply({ content: `✅ Reaction role panel created! (Message ID: \`${sentMsg.id}\`)`, ephemeral: true });
+        for (const e of Object.keys(roleMap)) {
+          await enqueueRoleAction(() => sentMsg.react(e));
+        }
+        return interaction.reply({ content: '✅ Reaction role panel created and ready for members!', ephemeral: true });
       }
     }
 
@@ -1215,26 +1384,34 @@ client.on('interactionCreate', async (interaction) => {
 });
 
 // ==========================================
-// REACTION ROLES LISTENER
+// REACTION ROLES LISTENER (QUEUED + NORMALIZED)
 // ==========================================
 async function handleReaction(reaction, user, add) {
   if (user.bot || !reaction.message.guild) return;
-  if (reaction.partial) await reaction.fetch().catch(() => {});
 
-  const db = loadDB();
-  const cfg = getGuildConfig(db, reaction.message.guild.id);
-  const msgRoles = cfg.reactionRoles[reaction.message.id];
-  if (!msgRoles) return;
+  await enqueueRoleAction(async () => {
+    if (reaction.partial) await reaction.fetch();
+    if (reaction.message.partial) await reaction.message.fetch();
 
-  const emojiKey = reaction.emoji.id ? reaction.emoji.toString() : reaction.emoji.name;
-  const roleId = msgRoles[emojiKey] || msgRoles[reaction.emoji.name];
-  if (!roleId) return;
+    const db = loadDB();
+    const cfg = getGuildConfig(db, reaction.message.guild.id);
+    const panel = cfg.reactionRoles[reaction.message.id];
+    if (!panel || !panel.roles) return;
 
-  const member = await reaction.message.guild.members.fetch(user.id).catch(() => null);
-  if (!member) return;
+    const rawKey = reaction.emoji.id ? reaction.emoji.toString() : reaction.emoji.name;
+    const normKey = normalizeEmoji(rawKey);
+    const roleId = panel.roles[normKey] || panel.roles[rawKey] || panel.roles[normalizeEmoji(reaction.emoji.name)];
+    if (!roleId) return;
 
-  if (add) await member.roles.add(roleId).catch(() => {});
-  else await member.roles.remove(roleId).catch(() => {});
+    const member = await reaction.message.guild.members.fetch(user.id);
+    if (!member) return;
+
+    if (add) {
+      await member.roles.add(roleId);
+    } else {
+      await member.roles.remove(roleId);
+    }
+  });
 }
 
 client.on('messageReactionAdd', (r, u) => handleReaction(r, u, true));
