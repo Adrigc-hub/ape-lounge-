@@ -17,7 +17,8 @@ const {
   ModalBuilder,
   TextInputBuilder,
   TextInputStyle,
-  ChannelType
+  ChannelType,
+  ActivityType
 } = require('discord.js');
 
 const TOKEN = process.env.TOKEN;
@@ -133,6 +134,43 @@ function getGuildConfig(db, guildId) {
   if (!db.guilds[guildId]) {
     db.guilds[guildId] = {
       disabledCommands: [],
+      botProfile: {
+        nickname: '',
+        statusText: 'Ape Lounge • /help'
+      },
+      plugins: {
+        leveling: true,
+        moderation: true,
+        reactionRoles: true,
+        welcomer: true,
+        tickets: true,
+        applications: true,
+        logging: true,
+        customCommands: true
+      },
+      leveling: {
+        xpPerMessage: 20,
+        announceLevelUp: true,
+        users: {}
+      },
+      welcomer: {
+        channelId: null,
+        welcomeMessage: '👋 Welcome {user} to **{server}**! You are member **#{count}**.',
+        goodbyeMessage: '🚪 **{user}** left **{server}**.'
+      },
+      logging: {
+        channelId: null
+      },
+      tickets: {
+        categoryId: null,
+        supportRoleName: 'Staff',
+        counter: 0,
+        openTickets: {}
+      },
+      customCommands: {
+        rules: '📜 Follow Discord ToS, respect staff, and keep chats clean!',
+        ip: '🌐 Check #announcements for the latest server info!'
+      },
       automod: {
         enabled: true,
         timeoutMinutes: 10,
@@ -177,6 +215,29 @@ function getGuildConfig(db, guildId) {
     saveDB(db);
   } else {
     const g = db.guilds[guildId];
+    g.botProfile = g.botProfile || { nickname: '', statusText: 'Ape Lounge • /help' };
+    g.plugins = {
+      leveling: true,
+      moderation: true,
+      reactionRoles: true,
+      welcomer: true,
+      tickets: true,
+      applications: true,
+      logging: true,
+      customCommands: true,
+      ...(g.plugins || {})
+    };
+    g.leveling = g.leveling || { xpPerMessage: 20, announceLevelUp: true, users: {} };
+    g.leveling.users = g.leveling.users || {};
+    g.welcomer = g.welcomer || {
+      channelId: null,
+      welcomeMessage: '👋 Welcome {user} to **{server}**! You are member **#{count}**.',
+      goodbyeMessage: '🚪 **{user}** left **{server}**.'
+    };
+    g.logging = g.logging || { channelId: null };
+    g.tickets = g.tickets || { categoryId: null, supportRoleName: 'Staff', counter: 0, openTickets: {} };
+    g.tickets.openTickets = g.tickets.openTickets || {};
+    g.customCommands = g.customCommands || {};
     g.notes = g.notes || {};
     g.todos = g.todos || {};
     g.messageCounts = g.messageCounts || {};
@@ -194,6 +255,18 @@ function getGuildConfig(db, guildId) {
     }
   }
   return db.guilds[guildId];
+}
+
+async function sendAuditLog(guild, cfg, title, description, color = 0x2dd4bf) {
+  if (!cfg.plugins?.logging || !cfg.logging?.channelId) return;
+  const ch = guild.channels.cache.get(cfg.logging.channelId);
+  if (!ch || !ch.isTextBased()) return;
+  const embed = new EmbedBuilder()
+    .setTitle(title)
+    .setDescription(description)
+    .setColor(color)
+    .setTimestamp();
+  await ch.send({ embeds: [embed] }).catch(() => {});
 }
 
 function resolveRoleFromInput(guild, roleRaw) {
@@ -242,15 +315,49 @@ function toRoman(num) {
   return out;
 }
 
+function xpForNextLevel(level) {
+  return 100 + level * 75;
+}
+
 // ==========================================
-// SLASH COMMANDS (120+ COMMANDS IN ENGLISH)
+// SLASH COMMANDS (ARCANE + APPY + INVITE TRACKER + CARL + SAPPHIRE + TICKETY + UTILITIES)
 // ==========================================
 const commandBuilders = [
-  // Core & Systems
-  new SlashCommandBuilder().setName('dashboard').setDescription('Open the Web App Dashboard (OP roles & permissions only)'),
+  // Core Dashboard & Plugins
+  new SlashCommandBuilder().setName('dashboard').setDescription('Open the Ape Lounge Web Dashboard (OP only)'),
+
+  // Arcane Leveling
+  new SlashCommandBuilder()
+    .setName('rank')
+    .setDescription('Check your Arcane-style level, XP, and progress bar')
+    .addUserOption(opt => opt.setName('user').setDescription('Member to inspect')),
+  new SlashCommandBuilder().setName('leaderboard').setDescription('Top 10 highest level members in the server'),
+  new SlashCommandBuilder()
+    .setName('setxp')
+    .setDescription('Set XP for a member (OP only)')
+    .addUserOption(opt => opt.setName('user').setDescription('Target member').setRequired(true))
+    .addIntegerOption(opt => opt.setName('xp').setDescription('XP amount').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('resetxp')
+    .setDescription('Reset XP and level for a member (OP only)')
+    .addUserOption(opt => opt.setName('user').setDescription('Target member').setRequired(true)),
+
+  // Tickety Support Tickets
+  new SlashCommandBuilder()
+    .setName('ticket-panel')
+    .setDescription('Create a Tickety support button panel in this channel (OP only)')
+    .addStringOption(opt => opt.setName('title').setDescription('Panel title'))
+    .addStringOption(opt => opt.setName('description').setDescription('Panel instructions')),
+  new SlashCommandBuilder().setName('ticket-close').setDescription('Close the current ticket channel (OP or Ticket Owner)'),
+  new SlashCommandBuilder()
+    .setName('ticket-add')
+    .setDescription('Add a user to the current ticket channel (OP only)')
+    .addUserOption(opt => opt.setName('user').setDescription('User to add').setRequired(true)),
+
+  // Carl-bot Reaction Roles & Custom Tags
   new SlashCommandBuilder()
     .setName('reaction-roles')
-    .setDescription('Create a reaction role panel in this channel')
+    .setDescription('Create a reaction role panel in this channel (OP only)')
     .addStringOption(opt =>
       opt.setName('template')
         .setDescription('Choose a quick template or custom panel')
@@ -262,17 +369,37 @@ const commandBuilders = [
         )
     ),
   new SlashCommandBuilder().setName('edit-reaction-roles').setDescription('Pick and edit a reaction role panel from this channel (OP only)'),
+  new SlashCommandBuilder()
+    .setName('tag')
+    .setDescription('Run a Carl-bot / Sapphire custom command tag')
+    .addStringOption(opt => opt.setName('name').setDescription('Tag name (e.g. rules, ip)').setRequired(true)),
+  new SlashCommandBuilder().setName('tags').setDescription('List all custom command tags in this server'),
+
+  // Appy Applications
   new SlashCommandBuilder().setName('apply').setDescription('Submit an application (Staff, Beta Tester, etc.)'),
 
-  // Activity, Invites & Server Stats
+  // Invite Tracker & Activity
   new SlashCommandBuilder()
     .setName('invites')
     .setDescription('See how many people joined thanks to you or another user')
     .addUserOption(opt => opt.setName('user').setDescription('User to check')),
+  new SlashCommandBuilder().setName('inviteleaderboard').setDescription('Top 10 inviters in this server'),
+  new SlashCommandBuilder()
+    .setName('addinvites')
+    .setDescription('Add bonus tracked invites to a user (OP only)')
+    .addUserOption(opt => opt.setName('user').setDescription('Target user').setRequired(true))
+    .addIntegerOption(opt => opt.setName('amount').setDescription('Invites to add').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('resetinvites')
+    .setDescription('Reset tracked invites for a user (OP only)')
+    .addUserOption(opt => opt.setName('user').setDescription('Target user').setRequired(true)),
   new SlashCommandBuilder()
     .setName('messages')
     .setDescription('See how many messages you or another user has written')
     .addUserOption(opt => opt.setName('user').setDescription('User to check')),
+  new SlashCommandBuilder().setName('msgleaderboard').setDescription('Top 10 most active chatters in this server'),
+
+  // Sapphire Server Counters & Info
   new SlashCommandBuilder().setName('members').setDescription('Show total members, humans, and bots in this server'),
   new SlashCommandBuilder().setName('membercount').setDescription('Quick member count summary'),
   new SlashCommandBuilder().setName('serverstats').setDescription('Show complete server statistics'),
@@ -285,10 +412,8 @@ const commandBuilders = [
   new SlashCommandBuilder().setName('perms').setDescription('Check your permissions in this channel'),
   new SlashCommandBuilder()
     .setName('whois')
-    .setDescription('Full profile card of a member')
+    .setDescription('Full profile card of a member (XP, Invites, Messages, Warns)')
     .addUserOption(opt => opt.setName('user').setDescription('Member to inspect')),
-
-  // Info Commands
   new SlashCommandBuilder().setName('help').setDescription('Show all available bot commands'),
   new SlashCommandBuilder().setName('ping').setDescription('Check bot latency and API response time'),
   new SlashCommandBuilder().setName('botping').setDescription('Detailed latency & heartbeat report'),
@@ -430,7 +555,7 @@ const commandBuilders = [
     .addUserOption(opt => opt.setName('user').setDescription('Recipient').setRequired(true))
     .addStringOption(opt => opt.setName('message').setDescription('Message to send').setRequired(true)),
 
-  // Super Useful Utilities (Original + 25 Ultra Useful Additions)
+  // Super Useful Utilities
   new SlashCommandBuilder()
     .setName('poll')
     .setDescription('Create a quick Yes/No poll')
@@ -454,9 +579,7 @@ const commandBuilders = [
     .setDescription('Set a quick timer in seconds (1-300)')
     .addIntegerOption(opt => opt.setName('seconds').setDescription('Seconds (1-300)').setRequired(true))
     .addStringOption(opt => opt.setName('label').setDescription('Timer label')),
-  new SlashCommandBuilder()
-    .setName('stopwatch')
-    .setDescription('Start a live stopwatch marker with timestamp'),
+  new SlashCommandBuilder().setName('stopwatch').setDescription('Start a live stopwatch marker with timestamp'),
   new SlashCommandBuilder()
     .setName('math')
     .setDescription('Calculate a math expression')
@@ -592,7 +715,7 @@ const commandBuilders = [
     .setDescription('Build a custom colored embed message')
     .addStringOption(opt => opt.setName('title').setDescription('Embed title').setRequired(true))
     .addStringOption(opt => opt.setName('description').setDescription('Embed description').setRequired(true))
-    .addStringOption(opt => opt.setName('color').setDescription('Optional hex color like #00ff88')),
+    .addStringOption(opt => opt.setName('color').setDescription('Optional hex color like #2dd4bf')),
   new SlashCommandBuilder()
     .setName('note')
     .setDescription('Save, view, or delete personal quick notes')
@@ -726,7 +849,9 @@ const allCommandNames = commandBuilders.map(c => c.name);
 const commandsJSON = commandBuilders.map(c => c.toJSON());
 
 const OP_STAFF_COMMANDS = new Set([
-  'dashboard', 'edit-reaction-roles', 'ban', 'checkban', 'softban', 'tempban', 'unban',
+  'dashboard', 'reaction-roles', 'edit-reaction-roles', 'ticket-panel', 'ticket-add',
+  'setxp', 'resetxp', 'addinvites', 'resetinvites',
+  'ban', 'checkban', 'softban', 'tempban', 'unban',
   'kick', 'timeout', 'untimeout', 'warn', 'warnings', 'clearwarns', 'purge',
   'purgeuser', 'slowmode', 'lock', 'unlock', 'nick', 'role', 'vcmove', 'vckick',
   'dm', 'announce', 'say', 'threadcreate'
@@ -752,6 +877,7 @@ const client = new Client({
 
 const snipedMessages = new Map();
 const afkUsers = new Map();
+const xpCooldowns = new Map();
 const inviteCacheByGuild = new Map();
 
 async function snapshotGuildInvites(guild) {
@@ -763,7 +889,7 @@ async function snapshotGuildInvites(guild) {
     }
     inviteCacheByGuild.set(guild.id, map);
   } catch {
-    // Missing Manage Guild permission on bot for invites
+    // Missing Manage Guild permission on bot
   }
 }
 
@@ -780,6 +906,26 @@ client.on('guildMemberAdd', async (member) => {
   const cfg = getGuildConfig(db, member.guild.id);
   const oldMap = inviteCacheByGuild.get(member.guild.id);
 
+  // Welcomer (Sapphire / Arcane style)
+  if (cfg.plugins?.welcomer && cfg.welcomer?.channelId) {
+    const wCh = member.guild.channels.cache.get(cfg.welcomer.channelId);
+    if (wCh && wCh.isTextBased()) {
+      const txt = (cfg.welcomer.welcomeMessage || 'Welcome {user} to **{server}**!')
+        .replace(/\{user\}/gi, `${member}`)
+        .replace(/\{server\}/gi, member.guild.name)
+        .replace(/\{count\}/gi, `${member.guild.memberCount}`);
+      const wEmbed = new EmbedBuilder()
+        .setTitle('👋 New Member Arrived')
+        .setDescription(txt)
+        .setThumbnail(member.user.displayAvatarURL())
+        .setColor(0x2dd4bf)
+        .setTimestamp();
+      await wCh.send({ embeds: [wEmbed] }).catch(() => {});
+    }
+  }
+
+  // Invite Tracker
+  let inviterText = 'Unknown / Vanity URL';
   try {
     const newInvites = await member.guild.invites.fetch();
     let matchedInviterId = null;
@@ -796,6 +942,7 @@ client.on('guildMemberAdd', async (member) => {
     if (matchedInviterId) {
       cfg.inviteCounts[matchedInviterId] = (cfg.inviteCounts[matchedInviterId] || 0) + 1;
       saveDB(db);
+      inviterText = `<@${matchedInviterId}> (**${cfg.inviteCounts[matchedInviterId]}** total invites)`;
     }
 
     const updatedMap = new Map();
@@ -806,9 +953,42 @@ client.on('guildMemberAdd', async (member) => {
   } catch {
     // Ignore if bot lacks invite fetch permission
   }
+
+  await sendAuditLog(
+    member.guild,
+    cfg,
+    '📥 Member Joined',
+    `**User:** ${member.user.tag} (\`${member.id}\`)\n**Invited by:** ${inviterText}`,
+    0x2dd4bf
+  );
 });
 
-client.on('messageDelete', (msg) => {
+client.on('guildMemberRemove', async (member) => {
+  if (!member.guild) return;
+  const db = loadDB();
+  const cfg = getGuildConfig(db, member.guild.id);
+
+  if (cfg.plugins?.welcomer && cfg.welcomer?.channelId && cfg.welcomer?.goodbyeMessage) {
+    const wCh = member.guild.channels.cache.get(cfg.welcomer.channelId);
+    if (wCh && wCh.isTextBased()) {
+      const txt = cfg.welcomer.goodbyeMessage
+        .replace(/\{user\}/gi, member.user.tag)
+        .replace(/\{server\}/gi, member.guild.name)
+        .replace(/\{count\}/gi, `${member.guild.memberCount}`);
+      await wCh.send(txt).catch(() => {});
+    }
+  }
+
+  await sendAuditLog(
+    member.guild,
+    cfg,
+    '📤 Member Left',
+    `**User:** ${member.user.tag} (\`${member.id}\`)`,
+    0xf43f5e
+  );
+});
+
+client.on('messageDelete', async (msg) => {
   if (!msg.guild || !msg.content || msg.author?.bot) return;
   snipedMessages.set(msg.channel.id, {
     content: msg.content,
@@ -816,10 +996,22 @@ client.on('messageDelete', (msg) => {
     avatar: msg.author.displayAvatarURL(),
     time: Date.now()
   });
+
+  const db = loadDB();
+  const cfg = getGuildConfig(db, msg.guild.id);
+  await sendAuditLog(
+    msg.guild,
+    cfg,
+    '🗑️ Message Deleted',
+    `**Author:** ${msg.author.tag}\n**Channel:** ${msg.channel}\n**Content:** ${msg.content.slice(0, 900)}`,
+    0xf59e0b
+  );
 });
 
 client.once('ready', async () => {
   console.log(`Bot online as ${client.user.tag}`);
+  client.user.setActivity('Ape Lounge • /dashboard', { type: ActivityType.Watching });
+
   for (const guild of client.guilds.cache.values()) {
     await snapshotGuildInvites(guild);
   }
@@ -834,7 +1026,7 @@ client.once('ready', async () => {
 });
 
 // ==========================================
-// WEB APP DASHBOARD (EXPRESS)
+// ARCANE-INSPIRED WEB APP DASHBOARD (EXPRESS)
 // ==========================================
 const app = express();
 app.use(express.urlencoded({ extended: true }));
@@ -843,6 +1035,7 @@ app.use(express.json());
 function renderDashboardHTML(guild, cfg, msg = '') {
   const rrCount = Object.keys(cfg.reactionRoles || {}).length;
   const appCount = Object.keys(cfg.applications?.templates || {}).length;
+  const tagCount = Object.keys(cfg.customCommands || {}).length;
   const activeCmdCount = allCommandNames.filter(n => n !== 'dashboard' && !cfg.disabledCommands.includes(n)).length;
 
   const cmdCheckboxes = allCommandNames
@@ -871,6 +1064,24 @@ function renderDashboardHTML(guild, cfg, msg = '') {
     `)
     .join('');
 
+  const tagCards = Object.entries(cfg.customCommands || {})
+    .map(([k, val]) => `
+      <div class="subcard">
+        <div class="row-between">
+          <div>
+            <strong>/tag ${k}</strong>
+            <p class="muted">${val}</p>
+          </div>
+          <form method="POST" action="/guild/${guild.id}/delete-tag">
+            <input type="hidden" name="pass" value="${DASHBOARD_PASS}">
+            <input type="hidden" name="key" value="${k}">
+            <button type="submit" class="btn-danger">Delete</button>
+          </form>
+        </div>
+      </div>
+    `)
+    .join('') || '<p class="muted">No custom tags created yet.</p>';
+
   const rrCards = Object.entries(cfg.reactionRoles)
     .map(([msgId, data]) => {
       const pairsStr = Object.entries(data.roles || {}).map(([e, r]) => `${e} = ${r}`).join('\n');
@@ -889,72 +1100,395 @@ function renderDashboardHTML(guild, cfg, msg = '') {
           <input type="text" name="desc" value="${(data.description || '').replace(/"/g, '&quot;')}">
           <label>Emoji = RoleID or @RoleName (one per line)</label>
           <textarea name="pairs" rows="3">${pairsStr}</textarea>
-          <button type="submit">Save & Sync Panel</button>
+          <button type="submit" class="btn-teal">Save & Sync Panel</button>
         </form>
       `;
     })
     .join('') || '<p class="muted">No reaction role panels created yet. Use /reaction-roles in Discord.</p>';
 
-  const channelsOptions = guild.channels.cache
-    .filter(c => c.isTextBased() && !c.isThread())
-    .map(c => `<option value="${c.id}" ${cfg.applications.reviewChannelId === c.id ? 'selected' : ''}>#${c.name}</option>`)
+  const buildChannelSelect = (selectedId) => {
+    const noneOpt = `<option value="">-- Disabled / None --</option>`;
+    const opts = guild.channels.cache
+      .filter(c => c.isTextBased() && !c.isThread())
+      .map(c => `<option value="${c.id}" ${selectedId === c.id ? 'selected' : ''}>#${c.name}</option>`)
+      .join('');
+    return noneOpt + opts;
+  };
+
+  const categoryOptions = `<option value="">-- Top of Server (No Category) --</option>` + guild.channels.cache
+    .filter(c => c.type === ChannelType.GuildCategory)
+    .map(c => `<option value="${c.id}" ${cfg.tickets?.categoryId === c.id ? 'selected' : ''}>${c.name}</option>`)
     .join('');
+
+  const botAvatar = client.user?.displayAvatarURL() || '';
+  const guildIcon = guild.iconURL() || botAvatar;
 
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${guild.name} • Ape Lounge Dashboard</title>
+  <title>${guild.name}'s Dashboard • Ape Lounge</title>
   <style>
-    * { box-sizing: border-box; }
-    body { font-family: system-ui, -apple-system, sans-serif; background: #0b0d13; color: #eef1f8; margin: 0; padding: 16px; }
-    .container { max-width: 840px; margin: auto; }
-    .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
-    h1 { margin: 0; font-size: 22px; color: #8ea1ff; }
-    h2 { margin: 0 0 12px; font-size: 18px; color: #fff; }
-    h3 { margin: 14px 0 8px; font-size: 15px; color: #c7d0f0; }
-    .muted { color: #9aa3bd; font-size: 13px; margin: 4px 0 0; }
-    .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 16px; }
-    .stat { background: #151924; border: 1px solid #262d40; border-radius: 10px; padding: 12px; text-align: center; }
-    .stat strong { display: block; font-size: 20px; color: #8ea1ff; }
-    .stat span { font-size: 12px; color: #9aa3bd; }
-    .card { background: #151924; border: 1px solid #262d40; border-radius: 14px; padding: 16px; margin-bottom: 16px; }
-    .subcard { background: #10131c; border: 1px solid #222838; border-radius: 10px; padding: 12px; margin-bottom: 12px; }
-    .row-between { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .badge { background: #22293d; color: #b8c4e8; padding: 3px 8px; border-radius: 6px; font-size: 11px; }
-    input[type=text], input[type=number], textarea, select {
-      width: 100%; background: #0b0e15; color: #fff;
-      border: 1px solid #2f374d; border-radius: 8px; padding: 10px; margin: 6px 0 12px; font-size: 14px;
+    :root {
+      --bg: #1e2024;
+      --surface: #272a30;
+      --surface-dark: #191b1f;
+      --border: #343840;
+      --teal: #34b399;
+      --teal-hover: #2a9680;
+      --danger: #f04747;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
     }
-    button { background: #5865F2; color: #fff; border: none; border-radius: 8px; padding: 10px 16px; font-weight: 600; cursor: pointer; font-size: 14px; }
-    .btn-danger { background: #da373c; padding: 6px 12px; font-size: 12px; }
-    .btn-ghost { background: #23293a; color: #dce3f7; text-decoration: none; padding: 8px 12px; border-radius: 8px; font-size: 13px; }
+    * { box-sizing: border-box; scroll-behavior: smooth; }
+    body {
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      margin: 0;
+      padding: 0;
+    }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: var(--surface-dark);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 18px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
+    .brand img { width: 34px; height: 34px; border-radius: 50%; object-fit: cover; border: 2px solid var(--teal); }
+    .hamburger {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 6px 11px;
+      font-size: 18px;
+      cursor: pointer;
+    }
+    .drawer {
+      display: none;
+      background: var(--surface-dark);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 18px;
+    }
+    .drawer.open { display: block; }
+    .drawer a {
+      display: block;
+      color: var(--text);
+      text-decoration: none;
+      padding: 9px 0;
+      font-weight: 500;
+      border-bottom: 1px solid #262930;
+    }
+    .drawer a:hover { color: var(--teal); }
+    .container { max-width: 780px; margin: auto; padding: 20px 16px 60px; }
+    .hero-title { font-size: 28px; font-weight: 800; margin: 6px 0 4px; line-height: 1.15; }
+    .hero-sub { color: var(--teal); font-size: 14px; font-weight: 600; text-decoration: none; }
+    .pill-bar { display: flex; gap: 8px; flex-wrap: wrap; margin: 14px 0 18px; }
+    .pill {
+      background: #2f333b;
+      border: 1px solid var(--border);
+      color: #e5e7eb;
+      padding: 6px 12px;
+      border-radius: 20px;
+      font-size: 12px;
+      font-weight: 600;
+      text-decoration: none;
+    }
+    .stats-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 20px; }
+    @media (max-width: 600px) { .stats-grid { grid-template-columns: repeat(2, 1fr); } }
+    .stat-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      text-align: center;
+    }
+    .stat-box strong { display: block; font-size: 20px; color: var(--teal); }
+    .stat-box span { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.5px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+      margin-bottom: 16px;
+    }
+    .plugin-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 12px;
+    }
+    .plugin-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    .plugin-title { font-size: 17px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+    .new-tag {
+      background: var(--teal);
+      color: #111;
+      font-size: 11px;
+      font-weight: 800;
+      padding: 2px 7px;
+      border-radius: 6px;
+    }
+    .switch { position: relative; display: inline-block; width: 46px; height: 24px; }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .slider {
+      position: absolute; cursor: pointer; inset: 0;
+      background-color: #4b5563; transition: .25s; border-radius: 24px;
+    }
+    .slider:before {
+      position: absolute; content: ""; height: 18px; width: 18px;
+      left: 3px; bottom: 3px; background-color: white; transition: .25s; border-radius: 50%;
+    }
+    input:checked + .slider { background-color: var(--teal); }
+    input:checked + .slider:before { transform: translateX(22px); }
+    .btn-teal {
+      background: var(--teal);
+      color: #101413;
+      border: none;
+      border-radius: 8px;
+      padding: 9px 16px;
+      font-weight: 700;
+      cursor: pointer;
+      font-size: 13px;
+      text-decoration: none;
+      display: inline-block;
+    }
+    .btn-teal:hover { background: var(--teal-hover); color: #fff; }
+    .btn-danger {
+      background: var(--danger);
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-weight: 600;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .subcard {
+      background: var(--surface-dark);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      margin-bottom: 10px;
+    }
+    .row-between { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .badge { background: #323741; color: #d1d5db; padding: 3px 8px; border-radius: 6px; font-size: 11px; }
+    label { font-size: 13px; font-weight: 600; color: #d1d5db; }
+    .muted { color: var(--muted); font-size: 13px; margin: 4px 0 0; }
+    input[type=text], input[type=number], textarea, select {
+      width: 100%;
+      background: var(--surface-dark);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      margin: 6px 0 12px;
+      font-size: 14px;
+    }
+    .bot-preview { display: flex; align-items: center; gap: 12px; margin: 10px 0; }
+    .bot-preview img { width: 54px; height: 54px; border-radius: 50%; border: 2px solid var(--teal); }
     .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
-    .chip { background: #10131c; border: 1px solid #2a3247; padding: 5px 9px; border-radius: 20px; font-size: 12px; cursor: pointer; }
-    .banner { background: #1d7a46; color: #fff; padding: 12px 14px; border-radius: 10px; margin-bottom: 14px; font-weight: 500; }
+    .chip { background: var(--surface-dark); border: 1px solid var(--border); padding: 5px 10px; border-radius: 20px; font-size: 12px; cursor: pointer; }
+    .banner {
+      background: rgba(52, 179, 153, 0.18);
+      border: 1px solid var(--teal);
+      color: #a7f3d0;
+      padding: 12px 14px;
+      border-radius: 10px;
+      margin-bottom: 16px;
+      font-weight: 600;
+    }
+    footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 28px; }
   </style>
 </head>
 <body>
+  <div class="topbar">
+    <div class="brand">
+      <img src="${guildIcon}" alt="Server">
+      <span>Ape Lounge</span>
+    </div>
+    <button class="hamburger" onclick="document.getElementById('navDrawer').classList.toggle('open')">☰</button>
+  </div>
+
+  <div id="navDrawer" class="drawer">
+    <a href="#sec-profile" onclick="document.getElementById('navDrawer').classList.remove('open')">🤖 Custom Bot Profile</a>
+    <a href="#sec-plugins" onclick="document.getElementById('navDrawer').classList.remove('open')">🧩 Plugins (Arcane / Tickety / Carl)</a>
+    <a href="#sec-leveling" onclick="document.getElementById('navDrawer').classList.remove('open')">📈 Leveling & XP</a>
+    <a href="#sec-tickets" onclick="document.getElementById('navDrawer').classList.remove('open')">🎫 Tickets (Tickety)</a>
+    <a href="#sec-welcomer" onclick="document.getElementById('navDrawer').classList.remove('open')">👋 Welcomer & Audit Logs</a>
+    <a href="#sec-automod" onclick="document.getElementById('navDrawer').classList.remove('open')">🛡️ Moderation & Auto-Mod</a>
+    <a href="#sec-apps" onclick="document.getElementById('navDrawer').classList.remove('open')">📝 Applications (Appy)</a>
+    <a href="#sec-rr" onclick="document.getElementById('navDrawer').classList.remove('open')">🎭 Reaction Roles</a>
+    <a href="#sec-tags" onclick="document.getElementById('navDrawer').classList.remove('open')">⚡ Custom Commands & Tags</a>
+    <a href="#sec-cmds" onclick="document.getElementById('navDrawer').classList.remove('open')">🎛️ Slash Command Toggles</a>
+  </div>
+
   <div class="container">
-    <div class="header">
-      <div>
-        <h1>🦍 Ape Lounge Control Center</h1>
-        <p class="muted">Server: <strong>${guild.name}</strong> • OP Roles: <code>Co Owner, Owner, Staff, Control, Kurixxa's Helper</code></p>
-      </div>
-      <a class="btn-ghost" href="/guild/${guild.id}?pass=${encodeURIComponent(DASHBOARD_PASS)}">↻ Refresh</a>
+    <h1 class="hero-title">${guild.name}'s<br>Dashboard</h1>
+    <a class="hero-sub" href="/guild/${guild.id}?pass=${encodeURIComponent(DASHBOARD_PASS)}">↻ Sync & Refresh Dashboard</a>
+
+    <div class="pill-bar">
+      <a class="pill" href="#sec-plugins">🧩 Plugins</a>
+      <a class="pill" href="#sec-tickets">🎫 Tickety</a>
+      <a class="pill" href="#sec-apps">📝 Appy</a>
+      <a class="pill" href="#sec-rr">🎭 Carl Roles</a>
+      <a class="pill" href="#sec-cmds">🎛️ Commands</a>
     </div>
 
     ${msg ? `<div class="banner">✅ ${msg}</div>` : ''}
 
-    <div class="stats">
-      <div class="stat"><strong>${rrCount}</strong><span>Reaction Panels</span></div>
-      <div class="stat"><strong>${appCount}</strong><span>Application Roles</span></div>
-      <div class="stat"><strong>${activeCmdCount}</strong><span>Active Commands</span></div>
+    <div class="stats-grid">
+      <div class="stat-box"><strong>${guild.memberCount}</strong><span>Members</span></div>
+      <div class="stat-box"><strong>${rrCount}</strong><span>Role Panels</span></div>
+      <div class="stat-box"><strong>${appCount}</strong><span>App Roles</span></div>
+      <div class="stat-box"><strong>${activeCmdCount}</strong><span>Commands</span></div>
     </div>
 
-    <div class="card">
-      <h2>🛡️ Auto-Moderation</h2>
+    <!-- Custom Bot Profile (Arcane style) -->
+    <div id="sec-profile" class="card">
+      <div class="plugin-title">Custom Bot <span class="new-tag">Live</span></div>
+      <p class="muted">Customize Ape Lounge's server nickname and live status text.</p>
+      <div class="bot-preview">
+        <img src="${botAvatar}" alt="Bot">
+        <div>
+          <strong>${client.user?.username || 'Ape Lounge'}</strong>
+          <div class="muted">${cfg.botProfile.statusText}</div>
+        </div>
+      </div>
+      <form method="POST" action="/guild/${guild.id}/bot-profile">
+        <input type="hidden" name="pass" value="${DASHBOARD_PASS}">
+        <label>Bot Server Nickname</label>
+        <input type="text" name="nickname" placeholder="Ape Lounge" value="${(cfg.botProfile.nickname || '').replace(/"/g, '&quot;')}">
+        <label>Bot Status Text</label>
+        <input type="text" name="statusText" placeholder="Ape Lounge • /help" value="${(cfg.botProfile.statusText || '').replace(/"/g, '&quot;')}">
+        <button type="submit" class="btn-teal">Save to Discord</button>
+      </form>
+    </div>
+
+    <!-- Plugins Hub (Arcane style cards) -->
+    <h2 id="sec-plugins" style="margin: 22px 0 12px;">Plugins</h2>
+    <p class="muted" style="margin-bottom: 14px;">Enable or disable modules from Arcane, Tickety, Appy, Carl-bot, and Sapphire.</p>
+
+    <form method="POST" action="/guild/${guild.id}/plugins">
+      <input type="hidden" name="pass" value="${DASHBOARD_PASS}">
+
+      <div class="plugin-card">
+        <div class="plugin-head">
+          <div class="plugin-title">📈 Leveling (Arcane XP)</div>
+          <label class="switch"><input type="checkbox" name="leveling" ${cfg.plugins.leveling ? 'checked' : ''}><span class="slider"></span></label>
+        </div>
+        <a href="#sec-leveling" class="btn-teal">Manage</a>
+      </div>
+
+      <div class="plugin-card">
+        <div class="plugin-head">
+          <div class="plugin-title">🛡️ Moderation & Auto-Mod</div>
+          <label class="switch"><input type="checkbox" name="moderation" ${cfg.plugins.moderation ? 'checked' : ''}><span class="slider"></span></label>
+        </div>
+        <a href="#sec-automod" class="btn-teal">Manage</a>
+      </div>
+
+      <div class="plugin-card">
+        <div class="plugin-head">
+          <div class="plugin-title">🎭 Role Management (Carl-bot)</div>
+          <label class="switch"><input type="checkbox" name="reactionRoles" ${cfg.plugins.reactionRoles ? 'checked' : ''}><span class="slider"></span></label>
+        </div>
+        <a href="#sec-rr" class="btn-teal">Manage</a>
+      </div>
+
+      <div class="plugin-card">
+        <div class="plugin-head">
+          <div class="plugin-title">🎫 Support Tickets (Tickety)</div>
+          <label class="switch"><input type="checkbox" name="tickets" ${cfg.plugins.tickets ? 'checked' : ''}><span class="slider"></span></label>
+        </div>
+        <a href="#sec-tickets" class="btn-teal">Manage</a>
+      </div>
+
+      <div class="plugin-card">
+        <div class="plugin-head">
+          <div class="plugin-title">📝 Applications (Appy)</div>
+          <label class="switch"><input type="checkbox" name="applications" ${cfg.plugins.applications ? 'checked' : ''}><span class="slider"></span></label>
+        </div>
+        <a href="#sec-apps" class="btn-teal">Manage</a>
+      </div>
+
+      <div class="plugin-card">
+        <div class="plugin-head">
+          <div class="plugin-title">👋 Welcomer & Logging (Sapphire)</div>
+          <label class="switch"><input type="checkbox" name="welcomer" ${cfg.plugins.welcomer ? 'checked' : ''}><span class="slider"></span></label>
+        </div>
+        <a href="#sec-welcomer" class="btn-teal">Manage</a>
+      </div>
+
+      <div class="plugin-card">
+        <div class="plugin-head">
+          <div class="plugin-title">⚡ Custom Commands (/tag)</div>
+          <label class="switch"><input type="checkbox" name="customCommands" ${cfg.plugins.customCommands ? 'checked' : ''}><span class="slider"></span></label>
+        </div>
+        <a href="#sec-tags" class="btn-teal">Manage</a>
+      </div>
+
+      <button type="submit" class="btn-teal" style="width:100%; padding:12px; font-size:15px; margin-bottom: 18px;">Save All Plugin Toggles</button>
+    </form>
+
+    <!-- Leveling Settings -->
+    <div id="sec-leveling" class="card">
+      <h3>📈 Leveling & XP Settings</h3>
+      <form method="POST" action="/guild/${guild.id}/leveling">
+        <input type="hidden" name="pass" value="${DASHBOARD_PASS}">
+        <label>Base XP per Message (5 - 100)</label>
+        <input type="number" name="xpPerMessage" value="${cfg.leveling.xpPerMessage}" min="5" max="100">
+        <label><input type="checkbox" name="announceLevelUp" ${cfg.leveling.announceLevelUp ? 'checked' : ''}> Send Level-Up celebration message in chat</label><br><br>
+        <button type="submit" class="btn-teal">Save Leveling</button>
+      </form>
+    </div>
+
+    <!-- Tickets Settings -->
+    <div id="sec-tickets" class="card">
+      <h3>🎫 Tickety Support Settings</h3>
+      <p class="muted">Use <code>/ticket-panel</code> in Discord to post an "Open Ticket" button panel.</p>
+      <form method="POST" action="/guild/${guild.id}/tickets" style="margin-top:10px;">
+        <input type="hidden" name="pass" value="${DASHBOARD_PASS}">
+        <label>Ticket Category</label>
+        <select name="categoryId">${categoryOptions}</select>
+        <label>Support Role Name (auto-added to tickets)</label>
+        <input type="text" name="supportRoleName" value="${(cfg.tickets.supportRoleName || 'Staff').replace(/"/g, '&quot;')}">
+        <button type="submit" class="btn-teal">Save Ticket Settings</button>
+      </form>
+    </div>
+
+    <!-- Welcomer & Logging -->
+    <div id="sec-welcomer" class="card">
+      <h3>👋 Welcomer & Audit Logging</h3>
+      <form method="POST" action="/guild/${guild.id}/welcomer">
+        <input type="hidden" name="pass" value="${DASHBOARD_PASS}">
+        <label>Welcome / Goodbye Channel</label>
+        <select name="welcomeChannelId">${buildChannelSelect(cfg.welcomer.channelId)}</select>
+        <label>Welcome Message (Placeholders: {user}, {server}, {count})</label>
+        <input type="text" name="welcomeMessage" value="${(cfg.welcomer.welcomeMessage || '').replace(/"/g, '&quot;')}">
+        <label>Goodbye Message</label>
+        <input type="text" name="goodbyeMessage" value="${(cfg.welcomer.goodbyeMessage || '').replace(/"/g, '&quot;')}">
+        <label>Audit Log Channel (Deletes, Joins, Leaves, Tickets)</label>
+        <select name="logChannelId">${buildChannelSelect(cfg.logging.channelId)}</select>
+        <button type="submit" class="btn-teal">Save Welcomer & Logs</button>
+      </form>
+    </div>
+
+    <!-- Auto-Mod -->
+    <div id="sec-automod" class="card">
+      <h3>🛡️ Auto-Moderation</h3>
       <form method="POST" action="/guild/${guild.id}/automod">
         <input type="hidden" name="pass" value="${DASHBOARD_PASS}">
         <label><input type="checkbox" name="enabled" ${cfg.automod.enabled ? 'checked' : ''}> Enable Auto-Mod (1st offense DM warning → 2nd offense Timeout + Warn)</label><br><br>
@@ -962,44 +1496,62 @@ function renderDashboardHTML(guild, cfg, msg = '') {
         <input type="number" name="timeoutMinutes" value="${cfg.automod.timeoutMinutes}" min="1" max="10080">
         <label>Banned Words (comma separated)</label>
         <textarea name="badWords" rows="3">${cfg.automod.badWords.join(', ')}</textarea>
-        <button type="submit">Save Auto-Mod</button>
+        <button type="submit" class="btn-teal">Save Auto-Mod</button>
       </form>
     </div>
 
-    <div class="card">
-      <h2>📝 Applications (/apply)</h2>
+    <!-- Applications -->
+    <div id="sec-apps" class="card">
+      <h3>📝 Applications (/apply)</h3>
       <form method="POST" action="/guild/${guild.id}/apps-settings">
         <input type="hidden" name="pass" value="${DASHBOARD_PASS}">
         <label><input type="checkbox" name="open" ${cfg.applications.open ? 'checked' : ''}> Applications OPEN</label><br><br>
         <label>Review Channel</label>
-        <select name="reviewChannelId">${channelsOptions}</select>
-        <button type="submit">Save Application Settings</button>
+        <select name="reviewChannelId">${buildChannelSelect(cfg.applications.reviewChannelId)}</select>
+        <button type="submit" class="btn-teal">Save Application Settings</button>
       </form>
-      <h3>Existing Application Roles</h3>
+      <h4 style="margin:14px 0 8px;">Existing Application Roles</h4>
       ${appCards}
-      <h3>Add / Edit Application Role</h3>
+      <h4 style="margin:14px 0 8px;">Add / Edit Application Role</h4>
       <form method="POST" action="/guild/${guild.id}/add-app">
         <input type="hidden" name="pass" value="${DASHBOARD_PASS}">
         <input type="text" name="key" placeholder="Short ID (e.g. moderator, builder)" required>
         <input type="text" name="label" placeholder="Display Name (e.g. Discord Moderator)" required>
-        <textarea name="questions" rows="4" placeholder="One question per line (max 5)" required></textarea>
-        <button type="submit">Save Application Role</button>
+        <textarea name="questions" rows="3" placeholder="One question per line (max 5)" required></textarea>
+        <button type="submit" class="btn-teal">Save Application Role</button>
       </form>
     </div>
 
-    <div class="card">
-      <h2>🎭 Reaction Role Panels</h2>
+    <!-- Reaction Roles -->
+    <div id="sec-rr" class="card">
+      <h3>🎭 Reaction Role Panels</h3>
       ${rrCards}
     </div>
 
-    <div class="card">
-      <h2>🎛️ Command Toggles (${allCommandNames.length} Total)</h2>
+    <!-- Custom Commands / Tags -->
+    <div id="sec-tags" class="card">
+      <h3>⚡ Custom Commands (/tag)</h3>
+      ${tagCards}
+      <form method="POST" action="/guild/${guild.id}/add-tag" style="margin-top:10px;">
+        <input type="hidden" name="pass" value="${DASHBOARD_PASS}">
+        <input type="text" name="key" placeholder="Command name (e.g. discord, store, rules)" required>
+        <textarea name="response" rows="2" placeholder="Bot reply message..." required></textarea>
+        <button type="submit" class="btn-teal">Save Custom Tag</button>
+      </form>
+    </div>
+
+    <!-- Slash Command Toggles -->
+    <div id="sec-cmds" class="card">
+      <h3>🎛️ Slash Commands (${allCommandNames.length} Total)</h3>
+      <p class="muted" style="margin-bottom:10px;">Toggle which slash commands are active in this server.</p>
       <form method="POST" action="/guild/${guild.id}/commands">
         <input type="hidden" name="pass" value="${DASHBOARD_PASS}">
         <div class="chips">${cmdCheckboxes}</div>
-        <button type="submit">Save Command Toggles</button>
+        <button type="submit" class="btn-teal">Save Slash Commands</button>
       </form>
     </div>
+
+    <footer>Ape Lounge Control Center • All-in-One Server Suite</footer>
   </div>
 </body>
 </html>`;
@@ -1007,11 +1559,11 @@ function renderDashboardHTML(guild, cfg, msg = '') {
 
 app.get('/', (req, res) => {
   const guildsList = client.guilds.cache
-    .map(g => `<li><a style="color:#8ea1ff" href="/guild/${g.id}?pass=${encodeURIComponent(DASHBOARD_PASS)}">${g.name}</a></li>`)
+    .map(g => `<li><a style="color:#34b399" href="/guild/${g.id}?pass=${encodeURIComponent(DASHBOARD_PASS)}">${g.name}</a></li>`)
     .join('');
-  res.send(`<html><body style="background:#0b0d13;color:#fff;font-family:sans-serif;padding:24px;">
+  res.send(`<html><body style="background:#1e2024;color:#fff;font-family:sans-serif;padding:24px;">
     <h2>🦍 Ape Lounge Dashboard</h2>
-    <p>Select a server or use <code>/dashboard</code> in Discord:</p>
+    <p>Select a server or run <code>/dashboard</code> in Discord:</p>
     <ul>${guildsList || '<li>Bot is not in any server yet.</li>'}</ul>
   </body></html>`);
 });
@@ -1020,17 +1572,87 @@ app.get('/guild/:id', (req, res) => {
   const guild = client.guilds.cache.get(req.params.id);
   if (!guild) return res.status(404).send('Server not found.');
   if (req.query.pass !== DASHBOARD_PASS) {
-    return res.send(`<html><body style="background:#0b0d13;color:#fff;font-family:sans-serif;padding:24px;">
-      <h2>Login to ${guild.name} Dashboard</h2>
+    return res.send(`<html><body style="background:#1e2024;color:#fff;font-family:sans-serif;padding:24px;">
+      <h2>Login to ${guild.name}'s Dashboard</h2>
       <form method="GET">
-        <input type="password" name="pass" placeholder="Dashboard Password" style="padding:10px;border-radius:8px;border:1px solid #333;background:#151924;color:#fff;">
-        <button type="submit" style="padding:10px 16px;background:#5865F2;color:#fff;border:none;border-radius:8px;">Enter</button>
+        <input type="password" name="pass" placeholder="Dashboard Password" style="padding:10px;border-radius:8px;border:1px solid #343840;background:#191b1f;color:#fff;">
+        <button type="submit" style="padding:10px 16px;background:#34b399;color:#111;font-weight:700;border:none;border-radius:8px;">Enter</button>
       </form>
     </body></html>`);
   }
   const db = loadDB();
   const cfg = getGuildConfig(db, guild.id);
   res.send(renderDashboardHTML(guild, cfg));
+});
+
+app.post('/guild/:id/bot-profile', async (req, res) => {
+  if (req.body.pass !== DASHBOARD_PASS) return res.status(403).send('Invalid password');
+  const guild = client.guilds.cache.get(req.params.id);
+  const db = loadDB();
+  const cfg = getGuildConfig(db, guild.id);
+  const nick = (req.body.nickname || '').trim();
+  const statusText = (req.body.statusText || 'Ape Lounge • /help').trim();
+  cfg.botProfile = { nickname: nick, statusText };
+  saveDB(db);
+
+  await guild.members.me?.setNickname(nick || null).catch(() => {});
+  client.user?.setActivity(statusText, { type: ActivityType.Watching });
+
+  res.send(renderDashboardHTML(guild, cfg, 'Bot profile saved to Discord!'));
+});
+
+app.post('/guild/:id/plugins', (req, res) => {
+  if (req.body.pass !== DASHBOARD_PASS) return res.status(403).send('Invalid password');
+  const guild = client.guilds.cache.get(req.params.id);
+  const db = loadDB();
+  const cfg = getGuildConfig(db, guild.id);
+  cfg.plugins = {
+    leveling: Boolean(req.body.leveling),
+    moderation: Boolean(req.body.moderation),
+    reactionRoles: Boolean(req.body.reactionRoles),
+    welcomer: Boolean(req.body.welcomer),
+    logging: Boolean(req.body.welcomer),
+    tickets: Boolean(req.body.tickets),
+    applications: Boolean(req.body.applications),
+    customCommands: Boolean(req.body.customCommands)
+  };
+  saveDB(db);
+  res.send(renderDashboardHTML(guild, cfg, 'Plugin toggles saved!'));
+});
+
+app.post('/guild/:id/leveling', (req, res) => {
+  if (req.body.pass !== DASHBOARD_PASS) return res.status(403).send('Invalid password');
+  const guild = client.guilds.cache.get(req.params.id);
+  const db = loadDB();
+  const cfg = getGuildConfig(db, guild.id);
+  cfg.leveling.xpPerMessage = Math.min(100, Math.max(5, parseInt(req.body.xpPerMessage, 10) || 20));
+  cfg.leveling.announceLevelUp = Boolean(req.body.announceLevelUp);
+  saveDB(db);
+  res.send(renderDashboardHTML(guild, cfg, 'Leveling settings saved!'));
+});
+
+app.post('/guild/:id/tickets', (req, res) => {
+  if (req.body.pass !== DASHBOARD_PASS) return res.status(403).send('Invalid password');
+  const guild = client.guilds.cache.get(req.params.id);
+  const db = loadDB();
+  const cfg = getGuildConfig(db, guild.id);
+  cfg.tickets.categoryId = req.body.categoryId || null;
+  cfg.tickets.supportRoleName = (req.body.supportRoleName || 'Staff').trim();
+  saveDB(db);
+  res.send(renderDashboardHTML(guild, cfg, 'Tickety settings saved!'));
+});
+
+app.post('/guild/:id/welcomer', (req, res) => {
+  if (req.body.pass !== DASHBOARD_PASS) return res.status(403).send('Invalid password');
+  const guild = client.guilds.cache.get(req.params.id);
+  const db = loadDB();
+  const cfg = getGuildConfig(db, guild.id);
+  cfg.welcomer.channelId = req.body.welcomeChannelId || null;
+  cfg.welcomer.welcomeMessage = req.body.welcomeMessage || '';
+  cfg.welcomer.goodbyeMessage = req.body.goodbyeMessage || '';
+  cfg.logging.channelId = req.body.logChannelId || null;
+  saveDB(db);
+  res.send(renderDashboardHTML(guild, cfg, 'Welcomer & Audit Log settings saved!'));
 });
 
 app.post('/guild/:id/automod', (req, res) => {
@@ -1082,6 +1704,29 @@ app.post('/guild/:id/delete-app', (req, res) => {
   res.send(renderDashboardHTML(guild, cfg, 'Deleted application role.'));
 });
 
+app.post('/guild/:id/add-tag', (req, res) => {
+  if (req.body.pass !== DASHBOARD_PASS) return res.status(403).send('Invalid password');
+  const guild = client.guilds.cache.get(req.params.id);
+  const db = loadDB();
+  const cfg = getGuildConfig(db, guild.id);
+  const key = req.body.key.toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  if (key) {
+    cfg.customCommands[key] = req.body.response.trim();
+    saveDB(db);
+  }
+  res.send(renderDashboardHTML(guild, cfg, `Saved custom command /tag ${key}`));
+});
+
+app.post('/guild/:id/delete-tag', (req, res) => {
+  if (req.body.pass !== DASHBOARD_PASS) return res.status(403).send('Invalid password');
+  const guild = client.guilds.cache.get(req.params.id);
+  const db = loadDB();
+  const cfg = getGuildConfig(db, guild.id);
+  delete cfg.customCommands[req.body.key];
+  saveDB(db);
+  res.send(renderDashboardHTML(guild, cfg, 'Deleted custom tag.'));
+});
+
 app.post('/guild/:id/commands', (req, res) => {
   if (req.body.pass !== DASHBOARD_PASS) return res.status(403).send('Invalid password');
   const guild = client.guilds.cache.get(req.params.id);
@@ -1090,7 +1735,7 @@ app.post('/guild/:id/commands', (req, res) => {
   const enabledList = Array.isArray(req.body.enabledCmds) ? req.body.enabledCmds : (req.body.enabledCmds ? [req.body.enabledCmds] : []);
   cfg.disabledCommands = allCommandNames.filter(n => n !== 'dashboard' && !enabledList.includes(n));
   saveDB(db);
-  res.send(renderDashboardHTML(guild, cfg, 'Command toggles saved!'));
+  res.send(renderDashboardHTML(guild, cfg, 'Slash command toggles saved!'));
 });
 
 app.post('/guild/:id/edit-rr', async (req, res) => {
@@ -1121,7 +1766,7 @@ app.post('/guild/:id/edit-rr', async (req, res) => {
         const updatedEmbed = new EmbedBuilder()
           .setTitle(newTitle)
           .setDescription(`${newDesc}\n\n${lines.join('\n')}`)
-          .setColor(0x5865F2);
+          .setColor(0x2dd4bf);
         await targetMsg.edit({ embeds: [updatedEmbed] }).catch(() => {});
         for (const e of Object.keys(roleMap)) {
           await enqueueRoleAction(() => targetMsg.react(e));
@@ -1136,7 +1781,7 @@ app.post('/guild/:id/edit-rr', async (req, res) => {
 app.listen(PORT, () => console.log(`Web Dashboard running on port ${PORT}`));
 
 // ==========================================
-// MESSAGE LISTENER (MSG COUNTER + AUTO-MOD + AFK + BETA DETECTOR)
+// MESSAGE LISTENER (XP + MSG COUNTER + AUTO-MOD + AFK + BETA DETECTOR)
 // ==========================================
 client.on('messageCreate', async (message) => {
   if (!message.guild || message.author.bot) return;
@@ -1144,9 +1789,40 @@ client.on('messageCreate', async (message) => {
   const db = loadDB();
   const cfg = getGuildConfig(db, message.guild.id);
 
+  // 1. Track Messages Written
   cfg.messageCounts[message.author.id] = (cfg.messageCounts[message.author.id] || 0) + 1;
+
+  // 2. Arcane-Style XP & Leveling
+  if (cfg.plugins?.leveling) {
+    const cdKey = `${message.guild.id}_${message.author.id}`;
+    const lastXpTime = xpCooldowns.get(cdKey) || 0;
+    if (Date.now() - lastXpTime >= 25000) {
+      xpCooldowns.set(cdKey, Date.now());
+      const uData = cfg.leveling.users[message.author.id] || { xp: 0, level: 0 };
+      const gained = (cfg.leveling.xpPerMessage || 20) + Math.floor(Math.random() * 10);
+      uData.xp += gained;
+
+      let needed = xpForNextLevel(uData.level);
+      let leveledUp = false;
+      while (uData.xp >= needed) {
+        uData.xp -= needed;
+        uData.level += 1;
+        needed = xpForNextLevel(uData.level);
+        leveledUp = true;
+      }
+      cfg.leveling.users[message.author.id] = uData;
+
+      if (leveledUp && cfg.leveling.announceLevelUp) {
+        await message.channel.send(
+          `🎉 GG ${message.author}! You leveled up to **Level ${uData.level}**!`
+        ).catch(() => {});
+      }
+    }
+  }
+
   saveDB(db);
 
+  // AFK checks
   if (afkUsers.has(message.author.id)) {
     afkUsers.delete(message.author.id);
     await message.reply(`👋 Welcome back ${message.author}, I removed your AFK status.`).catch(() => {});
@@ -1161,8 +1837,8 @@ client.on('messageCreate', async (message) => {
   const contentLower = message.content.toLowerCase();
   const freshAuthorMember = await fetchFreshMember(message.guild, message.author.id);
 
-  // 1. Auto-Mod (exempts OP roles/permissions)
-  if (cfg.automod.enabled && !hasAuthorizedRoleOrPerm(freshAuthorMember)) {
+  // 3. Auto-Mod (exempts OP roles/permissions)
+  if (cfg.plugins?.moderation && cfg.automod.enabled && !hasAuthorizedRoleOrPerm(freshAuthorMember)) {
     const hasBadWord = cfg.automod.badWords.some(word => {
       const regex = new RegExp(`\\b${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
       return regex.test(contentLower);
@@ -1212,7 +1888,7 @@ client.on('messageCreate', async (message) => {
     }
   }
 
-  // 2. Multilingual "How to get Beta Tester" Detector (Responds in English)
+  // 4. Multilingual "How to get Beta Tester" Detector
   const mentionsBeta = /\b(beta\s*tester|beta|tester|testeur|тестер|ベータ)\b/i.test(contentLower);
   const asksHow = /(how|get|become|join|want|apply|can i|como|cómo|quiero|ser|conseguir|obtener|puedo|comment|devenir|obtenir|como virar|quero ser|wie|bekomme|werde|come diventare|как стать|получить)/i.test(contentLower);
 
@@ -1222,7 +1898,7 @@ client.on('messageCreate', async (message) => {
       : '🔴 **Applications are currently CLOSED.**';
 
     const embed = new EmbedBuilder()
-      .setColor(cfg.applications.open ? 0x57F287 : 0xED4245)
+      .setColor(cfg.applications.open ? 0x2dd4bf : 0xED4245)
       .setTitle('🧪 Beta Tester Applications')
       .setDescription(
         `To apply for Beta Tester, run the **\`/apply\`** command and choose **Beta Tester**.\n\n` +
@@ -1264,7 +1940,123 @@ client.on('interactionCreate', async (interaction) => {
       });
     }
 
-    // /invites
+    // /dashboard (Arcane style ephemeral invite)
+    if (cmd === 'dashboard') {
+      const link = `${DASHBOARD_URL}/guild/${interaction.guild.id}?pass=${encodeURIComponent(DASHBOARD_PASS)}`;
+      const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setLabel('Visit dashboard').setStyle(ButtonStyle.Link).setURL(link)
+      );
+      return interaction.reply({
+        content: `⚙️ You can configure **Ape Lounge** on the dashboard.`,
+        components: [row],
+        ephemeral: true
+      });
+    }
+
+    // Arcane Leveling Commands
+    if (cmd === 'rank') {
+      if (!cfg.plugins?.leveling) return interaction.reply({ content: '🔴 Leveling plugin is disabled.', ephemeral: true });
+      const target = interaction.options.getUser('user') || interaction.user;
+      const uData = cfg.leveling.users[target.id] || { xp: 0, level: 0 };
+      const needed = xpForNextLevel(uData.level);
+      const pct = Math.min(100, Math.round((uData.xp / needed) * 100));
+      const filled = Math.round(pct / 10);
+      const bar = '🟩'.repeat(filled) + '⬛'.repeat(10 - filled);
+
+      return interaction.reply({
+        embeds: [new EmbedBuilder()
+          .setTitle(`📈 Rank — ${target.tag}`)
+          .setThumbnail(target.displayAvatarURL())
+          .setColor(0x2dd4bf)
+          .addFields(
+            { name: 'Level', value: `**${uData.level}**`, inline: true },
+            { name: 'XP Progress', value: `**${uData.xp} / ${needed}** (${pct}%)`, inline: true },
+            { name: 'Progress Bar', value: bar }
+          )]
+      });
+    }
+
+    if (cmd === 'leaderboard') {
+      const entries = Object.entries(cfg.leveling.users || {})
+        .sort((a, b) => (b[1].level * 100000 + b[1].xp) - (a[1].level * 100000 + a[1].xp))
+        .slice(0, 10);
+      const desc = entries.length
+        ? entries.map(([uid, d], i) => `**#${i + 1}** <@${uid}> — Level **${d.level}** (${d.xp} XP)`).join('\n')
+        : 'No XP recorded yet. Start chatting!';
+      return interaction.reply({
+        embeds: [new EmbedBuilder().setTitle(`🏆 ${interaction.guild.name} Level Leaderboard`).setDescription(desc).setColor(0x2dd4bf)]
+      });
+    }
+
+    if (cmd === 'setxp') {
+      const target = interaction.options.getUser('user');
+      const xp = Math.max(0, interaction.options.getInteger('xp'));
+      const lvl = Math.floor(xp / 150);
+      cfg.leveling.users[target.id] = { xp: xp % 150, level: lvl };
+      saveDB(db);
+      return interaction.reply(`✅ Updated **${target.tag}** to **Level ${lvl}** (${xp % 150} XP).`);
+    }
+
+    if (cmd === 'resetxp') {
+      const target = interaction.options.getUser('user');
+      cfg.leveling.users[target.id] = { xp: 0, level: 0 };
+      saveDB(db);
+      return interaction.reply(`🧹 Reset XP and level for **${target.tag}**.`);
+    }
+
+    // Tickety Commands
+    if (cmd === 'ticket-panel') {
+      if (!cfg.plugins?.tickets) return interaction.reply({ content: '🔴 Tickets plugin is disabled.', ephemeral: true });
+      const title = interaction.options.getString('title') || '🎫 Support Tickets';
+      const desc = interaction.options.getString('description') || 'Need help from Staff? Click **Open Ticket** below to create a private support channel.';
+      const embed = new EmbedBuilder().setTitle(title).setDescription(desc).setColor(0x2dd4bf);
+      const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('ticket_open_btn').setLabel('Open Ticket').setEmoji('🎫').setStyle(ButtonStyle.Success)
+      );
+      await interaction.channel.send({ embeds: [embed], components: [row] });
+      return interaction.reply({ content: '✅ Ticket panel created!', ephemeral: true });
+    }
+
+    if (cmd === 'ticket-close') {
+      const ticketInfo = cfg.tickets.openTickets[interaction.channel.id];
+      if (!ticketInfo) return interaction.reply({ content: '❌ This channel is not an active ticket.', ephemeral: true });
+      if (ticketInfo.ownerId !== interaction.user.id && !hasAuthorizedRoleOrPerm(actorMember)) {
+        return interaction.reply({ content: '🚫 Only the ticket owner or Staff can close this ticket.', ephemeral: true });
+      }
+      delete cfg.tickets.openTickets[interaction.channel.id];
+      saveDB(db);
+      await sendAuditLog(interaction.guild, cfg, '🎫 Ticket Closed', `**Ticket:** #${interaction.channel.name}\n**Closed by:** ${interaction.user.tag}`, 0xf43f5e);
+      await interaction.reply('🔒 Closing ticket in 3 seconds...');
+      setTimeout(() => interaction.channel.delete().catch(() => {}), 3000);
+      return;
+    }
+
+    if (cmd === 'ticket-add') {
+      const ticketInfo = cfg.tickets.openTickets[interaction.channel.id];
+      if (!ticketInfo) return interaction.reply({ content: '❌ Run this inside an open ticket channel.', ephemeral: true });
+      const user = interaction.options.getUser('user');
+      await interaction.channel.permissionOverwrites.edit(user.id, { ViewChannel: true, SendMessages: true, ReadMessageHistory: true });
+      return interaction.reply(`✅ Added ${user} to this ticket.`);
+    }
+
+    // Carl-bot / Sapphire Custom Tags
+    if (cmd === 'tag') {
+      if (!cfg.plugins?.customCommands) return interaction.reply({ content: '🔴 Custom commands plugin is disabled.', ephemeral: true });
+      const name = interaction.options.getString('name').toLowerCase().trim();
+      const resp = cfg.customCommands[name];
+      if (!resp) return interaction.reply({ content: `❌ Tag \`${name}\` not found. Use \`/tags\` to list available tags.`, ephemeral: true });
+      return interaction.reply(resp);
+    }
+
+    if (cmd === 'tags') {
+      const keys = Object.keys(cfg.customCommands || {});
+      return interaction.reply({
+        content: keys.length ? `⚡ **Custom Tags:** ${keys.map(k => `\`${k}\``).join(', ')}` : 'No custom tags configured yet.',
+        ephemeral: true
+      });
+    }
+
+    // Invite Tracker & Message Counters
     if (cmd === 'invites') {
       const target = interaction.options.getUser('user') || interaction.user;
       const trackedJoins = cfg.inviteCounts[target.id] || 0;
@@ -1278,14 +2070,14 @@ client.on('interactionCreate', async (interaction) => {
           }
         }
       } catch {
-        // Ignore if bot lacks permission to read guild invites
+        // Ignore if bot lacks permission
       }
 
       const totalInvites = Math.max(trackedJoins, activeInviteUses);
       return interaction.reply({
         embeds: [new EmbedBuilder()
           .setTitle(`📨 Invites — ${target.tag}`)
-          .setColor(0x5865F2)
+          .setColor(0x2dd4bf)
           .addFields(
             { name: 'People Joined', value: `**${totalInvites}**`, inline: true },
             { name: 'Tracked Joins', value: `**${trackedJoins}**`, inline: true },
@@ -1294,15 +2086,53 @@ client.on('interactionCreate', async (interaction) => {
       });
     }
 
-    // /messages
+    if (cmd === 'inviteleaderboard') {
+      const entries = Object.entries(cfg.inviteCounts || {})
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 10);
+      const desc = entries.length
+        ? entries.map(([uid, count], i) => `**#${i + 1}** <@${uid}> — **${count}** invite(s)`).join('\n')
+        : 'No tracked invites yet.';
+      return interaction.reply({
+        embeds: [new EmbedBuilder().setTitle(`📨 ${interaction.guild.name} Invite Leaderboard`).setDescription(desc).setColor(0x2dd4bf)]
+      });
+    }
+
+    if (cmd === 'addinvites') {
+      const target = interaction.options.getUser('user');
+      const amt = interaction.options.getInteger('amount');
+      cfg.inviteCounts[target.id] = Math.max(0, (cfg.inviteCounts[target.id] || 0) + amt);
+      saveDB(db);
+      return interaction.reply(`✅ **${target.tag}** now has **${cfg.inviteCounts[target.id]}** tracked invite(s).`);
+    }
+
+    if (cmd === 'resetinvites') {
+      const target = interaction.options.getUser('user');
+      cfg.inviteCounts[target.id] = 0;
+      saveDB(db);
+      return interaction.reply(`🧹 Reset tracked invites for **${target.tag}**.`);
+    }
+
     if (cmd === 'messages') {
       const target = interaction.options.getUser('user') || interaction.user;
       const count = cfg.messageCounts[target.id] || 0;
       return interaction.reply({
         embeds: [new EmbedBuilder()
           .setTitle(`💬 Messages Written — ${target.tag}`)
-          .setColor(0x57F287)
+          .setColor(0x2dd4bf)
           .setDescription(`**${target.tag}** has written **${count}** message(s) in **${interaction.guild.name}**.`)]
+      });
+    }
+
+    if (cmd === 'msgleaderboard') {
+      const entries = Object.entries(cfg.messageCounts || {})
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 10);
+      const desc = entries.length
+        ? entries.map(([uid, count], i) => `**#${i + 1}** <@${uid}> — **${count}** messages`).join('\n')
+        : 'No messages tracked yet.';
+      return interaction.reply({
+        embeds: [new EmbedBuilder().setTitle(`💬 ${interaction.guild.name} Top Chatters`).setDescription(desc).setColor(0x2dd4bf)]
       });
     }
 
@@ -1314,7 +2144,7 @@ client.on('interactionCreate', async (interaction) => {
       const humans = Math.max(0, total - bots);
       const embed = new EmbedBuilder()
         .setTitle(`👥 ${interaction.guild.name} — Members`)
-        .setColor(0x5865F2)
+        .setColor(0x2dd4bf)
         .addFields(
           { name: 'Total Members', value: `**${total}**`, inline: true },
           { name: 'Humans', value: `**${humans}**`, inline: true },
@@ -1331,7 +2161,7 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply({
         embeds: [new EmbedBuilder()
           .setTitle(`📊 ${g.name} Statistics`)
-          .setColor(0x5865F2)
+          .setColor(0x2dd4bf)
           .addFields(
             { name: 'Members', value: `${g.memberCount}`, inline: true },
             { name: 'Roles', value: `${g.roles.cache.size}`, inline: true },
@@ -1366,7 +2196,7 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply({
         embeds: [new EmbedBuilder()
           .setTitle(`Role Check: ${u.tag}`)
-          .setColor(0x5865F2)
+          .setColor(0x2dd4bf)
           .addFields(
             { name: 'OP Access', value: hasAuthorizedRoleOrPerm(m) ? '✅ Authorized (OP)' : '❌ Standard Member', inline: true },
             { name: 'Highest Role', value: `${m.roles.highest}`, inline: true },
@@ -1395,33 +2225,21 @@ client.on('interactionCreate', async (interaction) => {
     if (cmd === 'whois') {
       const u = interaction.options.getUser('user') || interaction.user;
       const m = await fetchFreshMember(interaction.guild, u.id);
+      const lvlData = cfg.leveling.users[u.id] || { xp: 0, level: 0 };
       return interaction.reply({
         embeds: [new EmbedBuilder()
           .setTitle(`🪪 ${u.tag}`)
           .setThumbnail(u.displayAvatarURL())
-          .setColor(m?.displayColor || 0x5865F2)
+          .setColor(m?.displayColor || 0x2dd4bf)
           .addFields(
-            { name: 'ID', value: u.id, inline: true },
-            { name: 'Messages Written', value: `${cfg.messageCounts[u.id] || 0}`, inline: true },
-            { name: 'Tracked Invites', value: `${cfg.inviteCounts[u.id] || 0}`, inline: true },
+            { name: 'Level / XP', value: `Lvl **${lvlData.level}** (${lvlData.xp} XP)`, inline: true },
+            { name: 'Messages', value: `${cfg.messageCounts[u.id] || 0}`, inline: true },
+            { name: 'Invites', value: `${cfg.inviteCounts[u.id] || 0}`, inline: true },
             { name: 'Warnings', value: `${(cfg.warns[u.id] || []).length}`, inline: true },
-            { name: 'Account Created', value: `<t:${Math.floor(u.createdTimestamp / 1000)}:R>`, inline: true },
-            { name: 'Joined Server', value: m ? `<t:${Math.floor(m.joinedTimestamp / 1000)}:R>` : 'N/A', inline: true }
+            { name: 'Created', value: `<t:${Math.floor(u.createdTimestamp / 1000)}:R>`, inline: true },
+            { name: 'Joined', value: m ? `<t:${Math.floor(m.joinedTimestamp / 1000)}:R>` : 'N/A', inline: true }
           )]
       });
-    }
-
-    // /dashboard
-    if (cmd === 'dashboard') {
-      const link = `${DASHBOARD_URL}/guild/${interaction.guild.id}?pass=${encodeURIComponent(DASHBOARD_PASS)}`;
-      const embed = new EmbedBuilder()
-        .setTitle('🌐 Ape Lounge Web App Dashboard')
-        .setColor(0x5865F2)
-        .setDescription('Click the button below to open the Web App where you can edit Auto-Mod, Applications, Reaction Roles, and commands.');
-      const row = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setLabel('Open Web Dashboard').setStyle(ButtonStyle.Link).setURL(link)
-      );
-      return interaction.reply({ embeds: [embed], components: [row], ephemeral: true });
     }
 
     // /reaction-roles
@@ -1484,7 +2302,7 @@ client.on('interactionCreate', async (interaction) => {
 
     // /apply
     if (cmd === 'apply') {
-      if (!cfg.applications.open) {
+      if (!cfg.plugins?.applications || !cfg.applications.open) {
         return interaction.reply({ content: '🔴 **Applications are currently closed.** Please check back later!', ephemeral: true });
       }
       const keys = Object.keys(cfg.applications.templates);
@@ -1509,6 +2327,7 @@ client.on('interactionCreate', async (interaction) => {
       const member = await fetchFreshMember(interaction.guild, user.id);
       if (!member || !member.bannable) return interaction.reply({ content: '❌ Cannot ban this user.', ephemeral: true });
       await member.ban({ reason });
+      await sendAuditLog(interaction.guild, cfg, '🔨 Member Banned', `**User:** ${user.tag}\n**By:** ${interaction.user.tag}\n**Reason:** ${reason}`, 0xf43f5e);
       return interaction.reply(`🔨 **${user.tag}** has been banned. Reason: *${reason}*`);
     }
 
@@ -1552,6 +2371,7 @@ client.on('interactionCreate', async (interaction) => {
       const member = await fetchFreshMember(interaction.guild, user.id);
       if (!member || !member.kickable) return interaction.reply({ content: '❌ Cannot kick this user.', ephemeral: true });
       await member.kick(reason);
+      await sendAuditLog(interaction.guild, cfg, '👢 Member Kicked', `**User:** ${user.tag}\n**By:** ${interaction.user.tag}\n**Reason:** ${reason}`, 0xf59e0b);
       return interaction.reply(`👢 **${user.tag}** has been kicked. Reason: *${reason}*`);
     }
 
@@ -1680,7 +2500,6 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply(`🔇 Disconnected **${user.tag}** from voice.`);
     }
 
-    // /dm with sender signature
     if (cmd === 'dm') {
       const user = interaction.options.getUser('user');
       const text = interaction.options.getString('message');
@@ -1698,13 +2517,14 @@ client.on('interactionCreate', async (interaction) => {
     if (cmd === 'help') {
       return interaction.reply({
         embeds: [new EmbedBuilder()
-          .setTitle('🤖 Ape Lounge Command Hub')
-          .setColor(0x5865F2)
-          .setDescription(`Total commands available: **${allCommandNames.length}**`)
+          .setTitle('🦍 Ape Lounge All-in-One Hub')
+          .setColor(0x2dd4bf)
+          .setDescription(`**${allCommandNames.length}** commands combining **Arcane, Tickety, Appy, Carl-bot, Sapphire & Invite Tracker**.`)
           .addFields(
-            { name: '📈 Activity & Server', value: '`/invites`, `/messages`, `/members`, `/membercount`, `/serverstats`, `/uptime`, `/invitebot`, `/rolecheck`, `/perms`, `/whois`, `/serverinfo`, `/botinfo`, `/userinfo`, `/avatar`, `/banner`, `/roleinfo`, `/roleid`, `/channelinfo`, `/channelid`, `/userid`, `/boostinfo`, `/emojis`, `/roleslist`, `/slowinfo`, `/afklist`, `/clearafk`' },
-            { name: '🛡️ OP & Systems', value: '`/dashboard`, `/reaction-roles`, `/edit-reaction-roles`, `/apply`, `/ban`, `/checkban`, `/softban`, `/tempban`, `/unban`, `/kick`, `/timeout`, `/untimeout`, `/warn`, `/warnings`, `/clearwarns`, `/purge`, `/purgeuser`, `/slowmode`, `/lock`, `/unlock`, `/nick`, `/role`, `/vcmove`, `/vckick`, `/dm`, `/announce`, `/say`, `/threadcreate`' },
-            { name: '🧰 Tools & Fun', value: '`/poll`, `/remind`, `/timer`, `/stopwatch`, `/math`, `/snipe`, `/calc`, `/percentchange`, `/splitbill`, `/age`, `/roman`, `/binary`, `/hexencode`, `/rot13`, `/slug`, `/extracturls`, `/randomnum`, `/dicepool`, `/coinflipmany`, `/tz`, `/tempconvert`, `/unitconvert`, `/unix`, `/uuid`, `/password`, `/hash`, `/base64`, `/color`, `/wordcount`, `/reverse`, `/uppercase`, `/lowercase`, `/embed`, `/note`, `/delnote`, `/noteinfo`, `/todo`, `/deltodo`, `/todoinfo`, `/pick`, `/teams`, `/countdown`, `/afk`, `/qr`, `/shorten`, `/jsonfmt`, `/pinghost`, `/inviteinfo`, `/talk`, `/8ball`, `/coinflip`, `/roll`, `/rps`, `/joke`, `/fact`, `/quote`, `/roast`, `/compliment`, `/rate`, `/ship`, `/trivia`, `/riddle`, `/emojify`, `/clap`, `/mock`, `/choose`, `/fortune`, `/slots`' }
+            { name: '📈 Arcane & Invite Tracker', value: '`/rank`, `/leaderboard`, `/setxp`, `/resetxp`, `/invites`, `/inviteleaderboard`, `/addinvites`, `/resetinvites`, `/messages`, `/msgleaderboard`' },
+            { name: '🎫 Tickety, Appy & Carl-bot', value: '`/dashboard`, `/ticket-panel`, `/ticket-close`, `/ticket-add`, `/apply`, `/reaction-roles`, `/edit-reaction-roles`, `/tag`, `/tags`' },
+            { name: '🛡️ OP Moderation', value: '`/ban`, `/checkban`, `/softban`, `/tempban`, `/unban`, `/kick`, `/timeout`, `/untimeout`, `/warn`, `/warnings`, `/clearwarns`, `/purge`, `/purgeuser`, `/slowmode`, `/lock`, `/unlock`, `/nick`, `/role`, `/vcmove`, `/vckick`, `/dm`, `/announce`, `/say`, `/threadcreate`' },
+            { name: '🧰 Sapphire & Utilities', value: '`/members`, `/serverstats`, `/whois`, `/rolecheck`, `/perms`, `/poll`, `/remind`, `/timer`, `/stopwatch`, `/math`, `/snipe`, `/calc`, `/percentchange`, `/splitbill`, `/age`, `/roman`, `/binary`, `/hexencode`, `/rot13`, `/slug`, `/extracturls`, `/randomnum`, `/dicepool`, `/coinflipmany`, `/tz`, `/tempconvert`, `/unitconvert`, `/unix`, `/uuid`, `/password`, `/hash`, `/base64`, `/color`, `/wordcount`, `/embed`, `/note`, `/todo`, `/qr`, `/jsonfmt`, `/pinghost`, `/inviteinfo`' }
           )]
       });
     }
@@ -1723,7 +2543,7 @@ client.on('interactionCreate', async (interaction) => {
         embeds: [new EmbedBuilder()
           .setTitle(g.name)
           .setThumbnail(g.iconURL())
-          .setColor(0x5865F2)
+          .setColor(0x2dd4bf)
           .addFields(
             { name: 'Owner', value: `<@${g.ownerId}>`, inline: true },
             { name: 'Members', value: `${g.memberCount}`, inline: true },
@@ -1739,7 +2559,7 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply({
         embeds: [new EmbedBuilder()
           .setTitle('Ape Lounge Bot Info')
-          .setColor(0x57F287)
+          .setColor(0x2dd4bf)
           .addFields(
             { name: 'Servers', value: `${client.guilds.cache.size}`, inline: true },
             { name: 'Commands', value: `${allCommandNames.length}`, inline: true },
@@ -1755,7 +2575,7 @@ client.on('interactionCreate', async (interaction) => {
         embeds: [new EmbedBuilder()
           .setTitle(user.tag)
           .setThumbnail(user.displayAvatarURL())
-          .setColor(0x5865F2)
+          .setColor(0x2dd4bf)
           .addFields(
             { name: 'ID', value: user.id, inline: true },
             { name: 'Created', value: `<t:${Math.floor(user.createdTimestamp / 1000)}:R>`, inline: true },
@@ -1781,14 +2601,14 @@ client.on('interactionCreate', async (interaction) => {
 
     if (cmd === 'avatar') {
       const user = interaction.options.getUser('user') || interaction.user;
-      return interaction.reply({ embeds: [new EmbedBuilder().setTitle(`${user.tag}'s Avatar`).setImage(user.displayAvatarURL({ size: 1024 })).setColor(0x5865F2)] });
+      return interaction.reply({ embeds: [new EmbedBuilder().setTitle(`${user.tag}'s Avatar`).setImage(user.displayAvatarURL({ size: 1024 })).setColor(0x2dd4bf)] });
     }
 
     if (cmd === 'banner') {
       const user = await interaction.options.getUser('user')?.fetch() || await interaction.user.fetch();
       const url = user.bannerURL({ size: 1024 });
       if (!url) return interaction.reply({ content: `❌ **${user.tag}** does not have a banner set.`, ephemeral: true });
-      return interaction.reply({ embeds: [new EmbedBuilder().setTitle(`${user.tag}'s Banner`).setImage(url).setColor(0x5865F2)] });
+      return interaction.reply({ embeds: [new EmbedBuilder().setTitle(`${user.tag}'s Banner`).setImage(url).setColor(0x2dd4bf)] });
     }
 
     if (cmd === 'roleinfo') {
@@ -1796,7 +2616,7 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply({
         embeds: [new EmbedBuilder()
           .setTitle(`Role: ${role.name}`)
-          .setColor(role.color || 0x5865F2)
+          .setColor(role.color || 0x2dd4bf)
           .addFields(
             { name: 'ID', value: role.id, inline: true },
             { name: 'Members', value: `${role.members.size}`, inline: true },
@@ -1810,7 +2630,7 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply({
         embeds: [new EmbedBuilder()
           .setTitle(`Channel: #${ch.name}`)
-          .setColor(0x5865F2)
+          .setColor(0x2dd4bf)
           .addFields(
             { name: 'ID', value: ch.id, inline: true },
             { name: 'Type', value: `${ch.type}`, inline: true },
@@ -1825,12 +2645,12 @@ client.on('interactionCreate', async (interaction) => {
 
     if (cmd === 'emojis') {
       const list = interaction.guild.emojis.cache.map(e => `${e} \`:${e.name}:\``).slice(0, 30).join(' ') || 'No custom emojis.';
-      return interaction.reply({ embeds: [new EmbedBuilder().setTitle('Custom Emojis').setDescription(list).setColor(0x5865F2)] });
+      return interaction.reply({ embeds: [new EmbedBuilder().setTitle('Custom Emojis').setDescription(list).setColor(0x2dd4bf)] });
     }
 
     if (cmd === 'roleslist') {
       const list = interaction.guild.roles.cache.filter(r => r.id !== interaction.guild.id).map(r => `${r}`).slice(0, 35).join(', ') || 'None';
-      return interaction.reply({ embeds: [new EmbedBuilder().setTitle('Server Roles').setDescription(list).setColor(0x5865F2)] });
+      return interaction.reply({ embeds: [new EmbedBuilder().setTitle('Server Roles').setDescription(list).setColor(0x2dd4bf)] });
     }
 
     // Utility commands
@@ -1847,7 +2667,7 @@ client.on('interactionCreate', async (interaction) => {
 
     if (cmd === 'announce') {
       await interaction.channel.send({
-        embeds: [new EmbedBuilder().setTitle(`📢 ${interaction.options.getString('title')}`).setDescription(interaction.options.getString('message')).setColor(0x5865F2).setTimestamp()]
+        embeds: [new EmbedBuilder().setTitle(`📢 ${interaction.options.getString('title')}`).setDescription(interaction.options.getString('message')).setColor(0x2dd4bf).setTimestamp()]
       });
       return interaction.reply({ content: '✅ Announcement posted!', ephemeral: true });
     }
@@ -2054,7 +2874,7 @@ client.on('interactionCreate', async (interaction) => {
 
     if (cmd === 'color') {
       const raw = interaction.options.getString('hex').replace('#', '').trim();
-      if (!/^[0-9a-fA-F]{6}$/.test(raw)) return interaction.reply({ content: '❌ Provide a 6-digit hex color like `#5865F2`.', ephemeral: true });
+      if (!/^[0-9a-fA-F]{6}$/.test(raw)) return interaction.reply({ content: '❌ Provide a 6-digit hex color like `#2dd4bf`.', ephemeral: true });
       return interaction.reply({ embeds: [new EmbedBuilder().setTitle(`Color #${raw.toUpperCase()}`).setColor(parseInt(raw, 16))] });
     }
 
@@ -2069,8 +2889,8 @@ client.on('interactionCreate', async (interaction) => {
     if (cmd === 'lowercase') return interaction.reply(interaction.options.getString('text').toLowerCase());
 
     if (cmd === 'embed') {
-      const cRaw = (interaction.options.getString('color') || '#5865F2').replace('#', '');
-      const color = /^[0-9a-fA-F]{6}$/.test(cRaw) ? parseInt(cRaw, 16) : 0x5865F2;
+      const cRaw = (interaction.options.getString('color') || '#2dd4bf').replace('#', '');
+      const color = /^[0-9a-fA-F]{6}$/.test(cRaw) ? parseInt(cRaw, 16) : 0x2dd4bf;
       return interaction.reply({
         embeds: [new EmbedBuilder().setTitle(interaction.options.getString('title')).setDescription(interaction.options.getString('description')).setColor(color)]
       });
@@ -2174,7 +2994,7 @@ client.on('interactionCreate', async (interaction) => {
     if (cmd === 'qr') {
       const encoded = encodeURIComponent(interaction.options.getString('data'));
       const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encoded}`;
-      return interaction.reply({ embeds: [new EmbedBuilder().setTitle('📱 QR Code').setImage(qrUrl).setColor(0x5865F2)] });
+      return interaction.reply({ embeds: [new EmbedBuilder().setTitle('📱 QR Code').setImage(qrUrl).setColor(0x2dd4bf)] });
     }
 
     if (cmd === 'shorten') {
@@ -2262,12 +3082,8 @@ client.on('interactionCreate', async (interaction) => {
       const u2 = interaction.options.getUser('user2');
       return interaction.reply(`💘 **${u1.username}** + **${u2.username}** = **${Math.floor(Math.random() * 101)}%** match!`);
     }
-    if (cmd === 'trivia') {
-      return interaction.reply('❓ **Trivia:** Which planet is known as the Red Planet?\n||Answer: Mars||');
-    }
-    if (cmd === 'riddle') {
-      return interaction.reply('🧩 **Riddle:** What has keys that open no locks, space but no room, and you can enter without going inside?\n||Answer: A keyboard||');
-    }
+    if (cmd === 'trivia') return interaction.reply('❓ **Trivia:** Which planet is known as the Red Planet?\n||Answer: Mars||');
+    if (cmd === 'riddle') return interaction.reply('🧩 **Riddle:** What has keys that open no locks, space but no room, and you can enter without going inside?\n||Answer: A keyboard||');
     if (cmd === 'emojify') {
       const map = { a: '🇦', b: '🇧', c: '🇨', d: '🇩', e: '🇪', f: '🇫', g: '🇬', h: '🇭', i: '🇮', j: '🇯', k: '🇰', l: '🇱', m: '🇲', n: '🇳', o: '🇴', p: '🇵', q: '🇶', r: '🇷', s: '🇸', t: '🇹', u: '🇺', v: '🇻', w: '🇼', x: '🇽', y: '🇾', z: '🇿' };
       const out = interaction.options.getString('text').toLowerCase().split('').map(ch => map[ch] || ch).join(' ');
@@ -2315,9 +3131,79 @@ client.on('interactionCreate', async (interaction) => {
     }
   }
 
-  // Buttons for Application Review (OP roles/perms only)
+  // Buttons (Tickety Open/Close + Appy Accept/Reject)
   if (interaction.isButton()) {
     const id = interaction.customId;
+
+    // Tickety Open Ticket
+    if (id === 'ticket_open_btn') {
+      if (!cfg.plugins?.tickets) return interaction.reply({ content: '🔴 Tickets are disabled.', ephemeral: true });
+
+      const existing = Object.entries(cfg.tickets.openTickets || {}).find(([, t]) => t.ownerId === interaction.user.id);
+      if (existing && interaction.guild.channels.cache.has(existing[0])) {
+        return interaction.reply({ content: `⚠️ You already have an open ticket: <#${existing[0]}>`, ephemeral: true });
+      }
+
+      cfg.tickets.counter = (cfg.tickets.counter || 0) + 1;
+      const num = String(cfg.tickets.counter).padStart(4, '0');
+      const supportRole = interaction.guild.roles.cache.find(
+        r => r.name.toLowerCase() === (cfg.tickets.supportRoleName || 'staff').toLowerCase()
+      );
+
+      const overwrites = [
+        { id: interaction.guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
+        { id: interaction.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] },
+        { id: client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageChannels] }
+      ];
+      if (supportRole) {
+        overwrites.push({
+          id: supportRole.id,
+          allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory]
+        });
+      }
+
+      const ticketChannel = await interaction.guild.channels.create({
+        name: `ticket-${num}`,
+        type: ChannelType.GuildText,
+        parent: cfg.tickets.categoryId || null,
+        permissionOverwrites: overwrites
+      });
+
+      cfg.tickets.openTickets[ticketChannel.id] = {
+        ownerId: interaction.user.id,
+        createdAt: Date.now()
+      };
+      saveDB(db);
+
+      const tEmbed = new EmbedBuilder()
+        .setTitle(`🎫 Ticket #${num}`)
+        .setDescription(`Hello ${interaction.user}, please describe your issue and Staff will assist you shortly.`)
+        .setColor(0x2dd4bf);
+      const tRow = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('ticket_close_btn').setLabel('Close Ticket').setEmoji('🔒').setStyle(ButtonStyle.Danger)
+      );
+
+      await ticketChannel.send({ content: `${interaction.user} ${supportRole || ''}`, embeds: [tEmbed], components: [tRow] });
+      await sendAuditLog(interaction.guild, cfg, '🎫 Ticket Opened', `**Ticket:** ${ticketChannel}\n**Owner:** ${interaction.user.tag}`, 0x2dd4bf);
+      return interaction.reply({ content: `✅ Ticket created: ${ticketChannel}`, ephemeral: true });
+    }
+
+    // Tickety Close Ticket Button
+    if (id === 'ticket_close_btn') {
+      const ticketInfo = cfg.tickets.openTickets[interaction.channel.id];
+      if (!ticketInfo) return interaction.reply({ content: '❌ Ticket data not found.', ephemeral: true });
+      if (ticketInfo.ownerId !== interaction.user.id && !hasAuthorizedRoleOrPerm(actorMember)) {
+        return interaction.reply({ content: '🚫 Only the ticket owner or Staff can close this ticket.', ephemeral: true });
+      }
+      delete cfg.tickets.openTickets[interaction.channel.id];
+      saveDB(db);
+      await sendAuditLog(interaction.guild, cfg, '🎫 Ticket Closed', `**Ticket:** #${interaction.channel.name}\n**Closed by:** ${interaction.user.tag}`, 0xf43f5e);
+      await interaction.reply('🔒 Closing ticket in 3 seconds...');
+      setTimeout(() => interaction.channel.delete().catch(() => {}), 3000);
+      return;
+    }
+
+    // Appy Review Buttons
     if (id.startsWith('app_accept_') || id.startsWith('app_reject_')) {
       if (!hasAuthorizedRoleOrPerm(actorMember)) {
         return interaction.reply({
@@ -2338,7 +3224,7 @@ client.on('interactionCreate', async (interaction) => {
       }
 
       const oldEmbed = EmbedBuilder.from(interaction.message.embeds[0])
-        .setColor(accepted ? 0x57F287 : 0xED4245)
+        .setColor(accepted ? 0x2dd4bf : 0xED4245)
         .addFields({ name: 'Decision', value: `${accepted ? '✅ Accepted' : '❌ Rejected'} by ${interaction.user}` });
 
       return interaction.update({ embeds: [oldEmbed], components: [] });
@@ -2394,7 +3280,7 @@ client.on('interactionCreate', async (interaction) => {
         return interaction.reply({ content: '❌ No valid roles found. Use `Emoji = @RoleName` or `Emoji = RoleID`.', ephemeral: true });
       }
 
-      const embed = new EmbedBuilder().setTitle(title).setDescription(`${desc}\n\n${lines.join('\n')}`).setColor(0x5865F2);
+      const embed = new EmbedBuilder().setTitle(title).setDescription(`${desc}\n\n${lines.join('\n')}`).setColor(0x2dd4bf);
 
       if (isEdit) {
         const oldPanel = cfg.reactionRoles[targetMsgId] || {};
@@ -2455,6 +3341,7 @@ async function handleReaction(reaction, user, add) {
 
     const db = loadDB();
     const cfg = getGuildConfig(db, reaction.message.guild.id);
+    if (!cfg.plugins?.reactionRoles) return;
     const panel = cfg.reactionRoles[reaction.message.id];
     if (!panel || !panel.roles) return;
 
