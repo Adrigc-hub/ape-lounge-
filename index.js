@@ -130,6 +130,43 @@ function saveDB(db) {
   fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
 }
 
+function normalizeCreatorAlerts(ca = {}) {
+  const channels = [];
+  if (Array.isArray(ca.channels)) {
+    for (const item of ca.channels) {
+      if (!item || !item.url) continue;
+      channels.push({
+        platform: item.platform === 'tiktok' ? 'tiktok' : 'youtube',
+        url: String(item.url).trim(),
+        lastVideoId: String(item.lastVideoId || '').trim()
+      });
+    }
+  }
+  if (channels.length === 0) {
+    if (ca.youtubeUrl) {
+      channels.push({
+        platform: 'youtube',
+        url: String(ca.youtubeUrl).trim(),
+        lastVideoId: String(ca.lastYouTubeVideoId || '').trim()
+      });
+    }
+    if (ca.tiktokUrl) {
+      channels.push({
+        platform: 'tiktok',
+        url: String(ca.tiktokUrl).trim(),
+        lastVideoId: ''
+      });
+    }
+  }
+
+  return {
+    channelId: ca.channelId || null,
+    channels,
+    autoCheckEnabled: ca.autoCheckEnabled !== false,
+    defaultMessage: ca.defaultMessage || '🎬 **{creator}** just posted a new video on **{platform}**! Watch it here: {url}'
+  };
+}
+
 function getGuildConfig(db, guildId) {
   if (!db.guilds[guildId]) {
     db.guilds[guildId] = {
@@ -170,10 +207,8 @@ function getGuildConfig(db, guildId) {
       },
       creatorAlerts: {
         channelId: null,
-        youtubeUrl: '',
-        tiktokUrl: '',
+        channels: [],
         autoCheckEnabled: true,
-        lastYouTubeVideoId: '',
         defaultMessage: '🎬 **{creator}** just posted a new video on **{platform}**! Watch it here: {url}'
       },
       customCommands: {
@@ -247,15 +282,7 @@ function getGuildConfig(db, guildId) {
     g.logging = g.logging || { channelId: null };
     g.tickets = g.tickets || { categoryId: null, supportRoleName: 'Staff', counter: 0, openTickets: {} };
     g.tickets.openTickets = g.tickets.openTickets || {};
-    g.creatorAlerts = {
-      channelId: null,
-      youtubeUrl: '',
-      tiktokUrl: '',
-      autoCheckEnabled: true,
-      lastYouTubeVideoId: '',
-      defaultMessage: '🎬 **{creator}** just posted a new video on **{platform}**! Watch it here: {url}',
-      ...(g.creatorAlerts || {})
-    };
+    g.creatorAlerts = normalizeCreatorAlerts(g.creatorAlerts);
     g.customCommands = g.customCommands || {};
     g.notes = g.notes || {};
     g.todos = g.todos || {};
@@ -289,7 +316,7 @@ async function sendAuditLog(guild, cfg, title, description, color = 0x2dd4bf) {
 }
 
 // ==========================================
-// CREATOR ALERTS (YOUTUBE AUTO-MONITOR + TIKTOK / MANUAL)
+// CREATOR ALERTS (MULTI-CHANNEL + YOUTUBE AUTO-MONITOR 60s)
 // ==========================================
 function decodeXml(str = '') {
   return str
@@ -298,6 +325,17 @@ function decodeXml(str = '') {
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'");
+}
+
+function formatCreatorUrl(platform, rawInput = '') {
+  const clean = String(rawInput).trim();
+  if (!clean) return '';
+  if (/^https?:\/\//i.test(clean)) return clean;
+  const handle = clean.replace(/^@/, '');
+  if (!handle) return '';
+  return platform === 'tiktok'
+    ? `https://www.tiktok.com/@${handle}`
+    : `https://www.youtube.com/@${handle}`;
 }
 
 async function resolveYouTubeChannelId(input = '') {
@@ -358,7 +396,7 @@ async function fetchLatestYouTubeVideo(youtubeInput) {
   };
 }
 
-async function publishVideoAlert(guild, cfg, platform, videoTitle, videoUrl, customNote = '') {
+async function publishVideoAlert(guild, cfg, platform, videoTitle, videoUrl, customNote = '', sourceUrlOverride = '') {
   const targetChId = cfg.creatorAlerts?.channelId;
   const channel = targetChId ? guild.channels.cache.get(targetChId) : null;
   if (!channel || !channel.isTextBased()) {
@@ -366,9 +404,14 @@ async function publishVideoAlert(guild, cfg, platform, videoTitle, videoUrl, cus
   }
 
   const isYT = platform.toLowerCase() === 'youtube';
-  const creatorLink = isYT
-    ? (cfg.creatorAlerts.youtubeUrl || 'https://youtube.com')
-    : (cfg.creatorAlerts.tiktokUrl || 'https://tiktok.com');
+  const matchedEntry = (cfg.creatorAlerts?.channels || []).find(
+    c => c.platform === (isYT ? 'youtube' : 'tiktok') && c.url
+  );
+  const creatorLink = sourceUrlOverride
+    ? formatCreatorUrl(isYT ? 'youtube' : 'tiktok', sourceUrlOverride)
+    : matchedEntry
+      ? formatCreatorUrl(isYT ? 'youtube' : 'tiktok', matchedEntry.url)
+      : (isYT ? 'https://youtube.com' : 'https://tiktok.com');
 
   const template = cfg.creatorAlerts.defaultMessage || '🎬 **{creator}** just posted a new video on **{platform}**! Watch it here: {url}';
   const formatted = template
@@ -409,36 +452,49 @@ async function publishVideoAlert(guild, cfg, platform, videoTitle, videoUrl, cus
   return { ok: true, channel };
 }
 
-async function checkGuildYouTubeAutoAlert(guild, forceNotifyLatest = false) {
+async function checkGuildYouTubeAutoAlert(guild) {
   const db = loadDB();
   const cfg = getGuildConfig(db, guild.id);
   const ca = cfg.creatorAlerts;
 
-  if (!cfg.plugins?.creatorAlerts || !ca?.autoCheckEnabled || !ca?.youtubeUrl || !ca?.channelId) {
-    return { checked: false };
+  if (!cfg.plugins?.creatorAlerts || !ca?.autoCheckEnabled || !ca?.channelId) {
+    return { checked: false, postedCount: 0, initializedCount: 0 };
   }
 
-  try {
-    const latest = await fetchLatestYouTubeVideo(ca.youtubeUrl);
-    if (!latest) return { checked: true, found: false };
+  const ytChannels = (ca.channels || []).filter(c => c.platform === 'youtube' && c.url);
+  if (ytChannels.length === 0) return { checked: false, postedCount: 0, initializedCount: 0 };
 
-    if (!ca.lastYouTubeVideoId && !forceNotifyLatest) {
-      ca.lastYouTubeVideoId = latest.videoId;
-      saveDB(db);
-      return { checked: true, initialized: true, latest };
+  let dirty = false;
+  let postedCount = 0;
+  let initializedCount = 0;
+  let lastLatest = null;
+
+  for (const item of ytChannels) {
+    try {
+      const latest = await fetchLatestYouTubeVideo(item.url);
+      if (!latest) continue;
+      lastLatest = latest;
+
+      if (!item.lastVideoId) {
+        item.lastVideoId = latest.videoId;
+        dirty = true;
+        initializedCount++;
+        continue;
+      }
+
+      if (latest.videoId !== item.lastVideoId) {
+        item.lastVideoId = latest.videoId;
+        dirty = true;
+        postedCount++;
+        await publishVideoAlert(guild, cfg, 'youtube', latest.title, latest.url, 'Auto-detected new upload', item.url);
+      }
+    } catch {
+      // Ignore single feed error so other channels still get checked
     }
-
-    if (latest.videoId !== ca.lastYouTubeVideoId || forceNotifyLatest) {
-      ca.lastYouTubeVideoId = latest.videoId;
-      saveDB(db);
-      await publishVideoAlert(guild, cfg, 'youtube', latest.title, latest.url, 'Auto-detected new upload');
-      return { checked: true, posted: true, latest };
-    }
-
-    return { checked: true, posted: false, latest };
-  } catch {
-    return { checked: true, error: true };
   }
+
+  if (dirty) saveDB(db);
+  return { checked: true, postedCount, initializedCount, totalChannels: ytChannels.length, latest: lastLatest };
 }
 
 let creatorMonitorStarted = false;
@@ -448,7 +504,7 @@ function startAutoCreatorMonitor() {
 
   const runAll = async () => {
     for (const guild of client.guilds.cache.values()) {
-      await checkGuildYouTubeAutoAlert(guild, false);
+      await checkGuildYouTubeAutoAlert(guild);
     }
   };
 
@@ -507,13 +563,11 @@ function xpForNextLevel(level) {
 }
 
 // ==========================================
-// SLASH COMMANDS (ARCANE + APPY + INVITE TRACKER + CARL + SAPPHIRE + TICKETY + CREATOR + UTILITIES)
+// SLASH COMMANDS
 // ==========================================
 const commandBuilders = [
-  // Core Dashboard & Plugins
   new SlashCommandBuilder().setName('dashboard').setDescription('Open the Ape Lounge Web Dashboard (OP only)'),
 
-  // Creator Alerts (YouTube & TikTok)
   new SlashCommandBuilder().setName('creator').setDescription('Show linked YouTube and TikTok accounts'),
   new SlashCommandBuilder()
     .setName('video-alert')
@@ -526,7 +580,6 @@ const commandBuilders = [
     .addStringOption(opt => opt.setName('url').setDescription('Direct video link (https://...)').setRequired(true))
     .addStringOption(opt => opt.setName('note').setDescription('Optional extra message')),
 
-  // Arcane Leveling
   new SlashCommandBuilder()
     .setName('rank')
     .setDescription('Check your Arcane-style level, XP, and progress bar')
@@ -542,7 +595,6 @@ const commandBuilders = [
     .setDescription('Reset XP and level for a member (OP only)')
     .addUserOption(opt => opt.setName('user').setDescription('Target member').setRequired(true)),
 
-  // Tickety Support Tickets
   new SlashCommandBuilder()
     .setName('ticket-panel')
     .setDescription('Create a Tickety support button panel in this channel (OP only)')
@@ -554,7 +606,6 @@ const commandBuilders = [
     .setDescription('Add a user to the current ticket channel (OP only)')
     .addUserOption(opt => opt.setName('user').setDescription('User to add').setRequired(true)),
 
-  // Carl-bot Reaction Roles & Custom Tags
   new SlashCommandBuilder()
     .setName('reaction-roles')
     .setDescription('Create a reaction role panel in this channel (OP only)')
@@ -575,10 +626,8 @@ const commandBuilders = [
     .addStringOption(opt => opt.setName('name').setDescription('Tag name (e.g. rules, ip)').setRequired(true)),
   new SlashCommandBuilder().setName('tags').setDescription('List all custom command tags in this server'),
 
-  // Appy Applications
   new SlashCommandBuilder().setName('apply').setDescription('Submit an application (Staff, Beta Tester, etc.)'),
 
-  // Invite Tracker & Activity
   new SlashCommandBuilder()
     .setName('invites')
     .setDescription('See how many people joined thanks to you or another user')
@@ -599,7 +648,6 @@ const commandBuilders = [
     .addUserOption(opt => opt.setName('user').setDescription('User to check')),
   new SlashCommandBuilder().setName('msgleaderboard').setDescription('Top 10 most active chatters in this server'),
 
-  // Sapphire Server Counters & Info
   new SlashCommandBuilder().setName('members').setDescription('Show total members, humans, and bots in this server'),
   new SlashCommandBuilder().setName('membercount').setDescription('Quick member count summary'),
   new SlashCommandBuilder().setName('serverstats').setDescription('Show complete server statistics'),
@@ -658,7 +706,6 @@ const commandBuilders = [
   new SlashCommandBuilder().setName('afklist').setDescription('List users currently AFK'),
   new SlashCommandBuilder().setName('clearafk').setDescription('Clear your active AFK status'),
 
-  // OP Moderation & Punishment Commands
   new SlashCommandBuilder()
     .setName('ban')
     .setDescription('Ban a member from the server (OP only)')
@@ -755,7 +802,6 @@ const commandBuilders = [
     .addUserOption(opt => opt.setName('user').setDescription('Recipient').setRequired(true))
     .addStringOption(opt => opt.setName('message').setDescription('Message to send').setRequired(true)),
 
-  // Super Useful Utilities
   new SlashCommandBuilder()
     .setName('poll')
     .setDescription('Create a quick Yes/No poll')
@@ -983,7 +1029,6 @@ const commandBuilders = [
     .setDescription('Create a public discussion thread in this channel (OP only)')
     .addStringOption(opt => opt.setName('name').setDescription('Thread name').setRequired(true)),
 
-  // Fun, Games & Talk
   new SlashCommandBuilder()
     .setName('talk')
     .setDescription('Chat with the bot, get a joke, or hear a random fun fact')
@@ -1319,6 +1364,22 @@ function renderDashboardHTML(guild, cfg, msg = '') {
     .map(c => `<option value="${c.id}" ${cfg.tickets?.categoryId === c.id ? 'selected' : ''}>${c.name}</option>`)
     .join('');
 
+  const creatorList = (cfg.creatorAlerts?.channels && cfg.creatorAlerts.channels.length > 0)
+    ? cfg.creatorAlerts.channels
+    : [{ platform: 'youtube', url: '', lastVideoId: '' }];
+
+  const creatorRowsHTML = creatorList.map(item => `
+    <div class="channel-row">
+      <select name="chPlatform" class="ch-plat">
+        <option value="youtube" ${item.platform === 'youtube' ? 'selected' : ''}>YouTube</option>
+        <option value="tiktok" ${item.platform === 'tiktok' ? 'selected' : ''}>TikTok</option>
+      </select>
+      <input type="text" name="chUrl" class="ch-url" placeholder="https://youtube.com/@Channel or @username" value="${(item.url || '').replace(/"/g, '&quot;')}">
+      <input type="hidden" name="chLastId" class="ch-last" value="${(item.lastVideoId || '').replace(/"/g, '&quot;')}">
+      <button type="button" class="btn-danger" onclick="removeChannelRow(this)">✕</button>
+    </div>
+  `).join('');
+
   const botAvatar = client.user?.displayAvatarURL() || '';
   const guildIcon = guild.iconURL() || botAvatar;
 
@@ -1465,6 +1526,17 @@ function renderDashboardHTML(guild, cfg, msg = '') {
       display: inline-block;
     }
     .btn-teal:hover { background: var(--teal-hover); color: #fff; }
+    .btn-secondary {
+      background: #323741;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-weight: 600;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    .btn-secondary:hover { border-color: var(--teal); color: var(--teal); }
     .btn-danger {
       background: var(--danger);
       color: #fff;
@@ -1474,6 +1546,20 @@ function renderDashboardHTML(guild, cfg, msg = '') {
       font-weight: 600;
       font-size: 12px;
       cursor: pointer;
+    }
+    .channel-row {
+      display: grid;
+      grid-template-columns: 120px 1fr auto;
+      gap: 8px;
+      align-items: center;
+      margin-bottom: 8px;
+    }
+    .channel-row select, .channel-row input {
+      margin: 0;
+    }
+    @media (max-width: 560px) {
+      .channel-row { grid-template-columns: 1fr auto; }
+      .channel-row select { grid-column: 1 / -1; }
     }
     .subcard {
       background: var(--surface-dark);
@@ -1557,21 +1643,19 @@ function renderDashboardHTML(guild, cfg, msg = '') {
       <div class="stat-box"><strong>${activeCmdCount}</strong><span>Commands</span></div>
     </div>
 
-    <!-- Creator Alerts (YouTube Auto + TikTok / Manual) -->
+    <!-- Creator Alerts (Multi-Channel + YouTube Auto 60s) -->
     <div id="sec-creator" class="card">
       <div class="plugin-title">🎬 Creator Alerts (YouTube & TikTok) <span class="new-tag">Auto 60s</span></div>
-      <p class="muted">Link your YouTube and/or TikTok account, pick the announcement channel, and auto-detect new YouTube uploads every 60s.</p>
+      <p class="muted">Link one or multiple YouTube / TikTok channels, pick the announcement channel, and auto-detect new YouTube uploads every 60s.</p>
 
       <form method="POST" action="/guild/${guild.id}/creator-config" style="margin-top:12px;">
         <input type="hidden" name="pass" value="${DASHBOARD_PASS}">
         <label>Announcement Channel in Discord</label>
         <select name="channelId">${buildChannelSelect(cfg.creatorAlerts?.channelId)}</select>
 
-        <label>YouTube Channel URL or @Handle</label>
-        <input type="text" name="youtubeUrl" placeholder="https://youtube.com/@YourChannel" value="${(cfg.creatorAlerts?.youtubeUrl || '').replace(/"/g, '&quot;')}">
-
-        <label>TikTok Profile URL or @Username</label>
-        <input type="text" name="tiktokUrl" placeholder="https://www.tiktok.com/@yourusername" value="${(cfg.creatorAlerts?.tiktokUrl || '').replace(/"/g, '&quot;')}">
+        <label>Linked Creator Channels</label>
+        <div id="creatorChannelsContainer">${creatorRowsHTML}</div>
+        <button type="button" class="btn-secondary" onclick="addChannelRow()" style="margin-bottom:14px;">+ Add Channel</button><br>
 
         <label>Alert Message Template ({creator}, {platform}, {title}, {url})</label>
         <input type="text" name="defaultMessage" value="${(cfg.creatorAlerts?.defaultMessage || '').replace(/"/g, '&quot;')}">
@@ -1815,6 +1899,35 @@ function renderDashboardHTML(guild, cfg, msg = '') {
 
     <footer>Ape Lounge Control Center • All-in-One Server Suite</footer>
   </div>
+
+  <script>
+    function addChannelRow() {
+      const container = document.getElementById('creatorChannelsContainer');
+      const row = document.createElement('div');
+      row.className = 'channel-row';
+      row.innerHTML = \`
+        <select name="chPlatform" class="ch-plat">
+          <option value="youtube">YouTube</option>
+          <option value="tiktok">TikTok</option>
+        </select>
+        <input type="text" name="chUrl" class="ch-url" placeholder="https://youtube.com/@Channel or @username">
+        <input type="hidden" name="chLastId" class="ch-last" value="">
+        <button type="button" class="btn-danger" onclick="removeChannelRow(this)">✕</button>
+      \`;
+      container.appendChild(row);
+    }
+
+    function removeChannelRow(btn) {
+      const container = document.getElementById('creatorChannelsContainer');
+      const rows = container.querySelectorAll('.channel-row');
+      if (rows.length > 1) {
+        btn.parentElement.remove();
+      } else {
+        rows[0].querySelector('.ch-url').value = '';
+        rows[0].querySelector('.ch-last').value = '';
+      }
+    }
+  </script>
 </body>
 </html>`;
 }
@@ -1852,19 +1965,38 @@ app.post('/guild/:id/creator-config', (req, res) => {
   const guild = client.guilds.cache.get(req.params.id);
   const db = loadDB();
   const cfg = getGuildConfig(db, guild.id);
-  const newYt = (req.body.youtubeUrl || '').trim();
-  const changedYt = newYt !== (cfg.creatorAlerts?.youtubeUrl || '');
+
+  const toArr = (v) => Array.isArray(v) ? v : (v !== undefined ? [v] : []);
+  const plats = toArr(req.body.chPlatform);
+  const urls = toArr(req.body.chUrl);
+  const lastIds = toArr(req.body.chLastId);
+
+  const oldMap = new Map(
+    (cfg.creatorAlerts?.channels || []).map(c => [`${c.platform}::${c.url.toLowerCase()}`, c.lastVideoId || ''])
+  );
+
+  const channels = [];
+  for (let i = 0; i < urls.length; i++) {
+    const cleanUrl = String(urls[i] || '').trim();
+    if (!cleanUrl) continue;
+    const plat = plats[i] === 'tiktok' ? 'tiktok' : 'youtube';
+    const key = `${plat}::${cleanUrl.toLowerCase()}`;
+    const savedLastId = String(lastIds[i] || '').trim() || oldMap.get(key) || '';
+    channels.push({
+      platform: plat,
+      url: cleanUrl,
+      lastVideoId: savedLastId
+    });
+  }
 
   cfg.creatorAlerts = {
     channelId: req.body.channelId || null,
-    youtubeUrl: newYt,
-    tiktokUrl: (req.body.tiktokUrl || '').trim(),
+    channels,
     autoCheckEnabled: Boolean(req.body.autoCheckEnabled),
-    lastYouTubeVideoId: changedYt ? '' : (cfg.creatorAlerts?.lastYouTubeVideoId || ''),
     defaultMessage: (req.body.defaultMessage || '🎬 **{creator}** just posted a new video on **{platform}**! Watch it here: {url}').trim()
   };
   saveDB(db);
-  res.send(renderDashboardHTML(guild, cfg, 'Creator YouTube/TikTok settings saved! Auto-monitor checks every 60s.'));
+  res.send(renderDashboardHTML(guild, cfg, `Saved ${channels.length} creator channel(s)! Auto-monitor checks every 60s.`));
 });
 
 app.post('/guild/:id/creator-check-now', async (req, res) => {
@@ -1872,12 +2004,12 @@ app.post('/guild/:id/creator-check-now', async (req, res) => {
   const guild = client.guilds.cache.get(req.params.id);
   const db = loadDB();
   const cfg = getGuildConfig(db, guild.id);
-  const result = await checkGuildYouTubeAutoAlert(guild, false);
-  const statusMsg = result.posted
-    ? `New video found and announced: ${result.latest.title}`
-    : result.initialized
-      ? `Linked and synced latest video (${result.latest.title}). Future uploads will auto-post!`
-      : 'Checked YouTube feed — no new video yet.';
+  const result = await checkGuildYouTubeAutoAlert(guild);
+  const statusMsg = result.postedCount > 0
+    ? `Found and announced ${result.postedCount} new video(s)!`
+    : result.initializedCount > 0
+      ? `Synced ${result.initializedCount} YouTube channel(s). Future uploads will auto-post!`
+      : `Checked ${result.totalChannels || 0} YouTube channel(s) — no new video yet.`;
   res.send(renderDashboardHTML(guild, cfg, statusMsg));
 });
 
@@ -2097,7 +2229,7 @@ app.post('/guild/:id/edit-rr', async (req, res) => {
 app.listen(PORT, () => console.log(`Web Dashboard running on port ${PORT}`));
 
 // ==========================================
-// MESSAGE LISTENER (XP + MSG COUNTER + AUTO-MOD + AFK + BETA DETECTOR)
+// MESSAGE LISTENER
 // ==========================================
 client.on('messageCreate', async (message) => {
   if (!message.guild || message.author.bot) return;
@@ -2264,17 +2396,18 @@ client.on('interactionCreate', async (interaction) => {
     }
 
     if (cmd === 'creator') {
-      const yt = cfg.creatorAlerts?.youtubeUrl || 'Not linked';
-      const tt = cfg.creatorAlerts?.tiktokUrl || 'Not linked';
+      const list = cfg.creatorAlerts?.channels || [];
       const ch = cfg.creatorAlerts?.channelId ? `<#${cfg.creatorAlerts.channelId}>` : 'Not selected';
       const autoStatus = cfg.creatorAlerts?.autoCheckEnabled !== false ? '🟢 Every 60s' : '🔴 Off';
+      const formattedList = list.length
+        ? list.map((c, i) => `${i + 1}. **${c.platform === 'tiktok' ? 'TikTok' : 'YouTube'}** — ${c.url}`).join('\n')
+        : 'No channels linked yet.';
       return interaction.reply({
         embeds: [new EmbedBuilder()
-          .setTitle(`🎬 ${interaction.guild.name} Creator Links`)
+          .setTitle(`🎬 ${interaction.guild.name} Creator Channels`)
           .setColor(0x2dd4bf)
+          .setDescription(formattedList)
           .addFields(
-            { name: 'YouTube', value: yt, inline: true },
-            { name: 'TikTok', value: tt, inline: true },
             { name: 'Alert Channel', value: ch, inline: true },
             { name: 'YouTube Auto-Monitor', value: autoStatus, inline: true }
           )]
@@ -2293,7 +2426,6 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply({ content: `✅ Video alert sent to ${result.channel}!`, ephemeral: true });
     }
 
-    // Arcane Leveling Commands
     if (cmd === 'rank') {
       if (!cfg.plugins?.leveling) return interaction.reply({ content: '🔴 Leveling plugin is disabled.', ephemeral: true });
       const target = interaction.options.getUser('user') || interaction.user;
@@ -2344,7 +2476,6 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply(`🧹 Reset XP and level for **${target.tag}**.`);
     }
 
-    // Tickety Commands
     if (cmd === 'ticket-panel') {
       if (!cfg.plugins?.tickets) return interaction.reply({ content: '🔴 Tickets plugin is disabled.', ephemeral: true });
       const title = interaction.options.getString('title') || '🎫 Support Tickets';
@@ -2379,7 +2510,6 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply(`✅ Added ${user} to this ticket.`);
     }
 
-    // Carl-bot / Sapphire Custom Tags
     if (cmd === 'tag') {
       if (!cfg.plugins?.customCommands) return interaction.reply({ content: '🔴 Custom commands plugin is disabled.', ephemeral: true });
       const name = interaction.options.getString('name').toLowerCase().trim();
@@ -2396,7 +2526,6 @@ client.on('interactionCreate', async (interaction) => {
       });
     }
 
-    // Invite Tracker & Message Counters
     if (cmd === 'invites') {
       const target = interaction.options.getUser('user') || interaction.user;
       const trackedJoins = cfg.inviteCounts[target.id] || 0;
@@ -2653,7 +2782,6 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply({ content: '📋 Choose an application below:', components: [new ActionRowBuilder().addComponents(menu)], ephemeral: true });
     }
 
-    // OP Moderation & Punishment commands
     if (cmd === 'ban') {
       const user = interaction.options.getUser('user');
       const reason = interaction.options.getString('reason') || 'No reason provided';
@@ -2985,7 +3113,6 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply({ embeds: [new EmbedBuilder().setTitle('Server Roles').setDescription(list).setColor(0x2dd4bf)] });
     }
 
-    // Utility commands
     if (cmd === 'poll') {
       const q = interaction.options.getString('question');
       const msg = await interaction.reply({
@@ -3371,7 +3498,6 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply(`🧵 Created thread ${thread}`);
     }
 
-    // Fun & Talk commands
     const jokes = [
       'Why do programmers prefer dark mode? Because light attracts bugs!',
       'Why did the Discord bot go to therapy? It had too many unresolved promises!',
@@ -3463,7 +3589,6 @@ client.on('interactionCreate', async (interaction) => {
     }
   }
 
-  // Buttons (Tickety Open/Close + Appy Accept/Reject)
   if (interaction.isButton()) {
     const id = interaction.customId;
 
@@ -3560,7 +3685,6 @@ client.on('interactionCreate', async (interaction) => {
     }
   }
 
-  // Select Menus
   if (interaction.isStringSelectMenu()) {
     if (interaction.customId === 'rr_pick_panel_to_edit') {
       const msgId = interaction.values[0];
@@ -3594,7 +3718,6 @@ client.on('interactionCreate', async (interaction) => {
     }
   }
 
-  // Modals
   if (interaction.isModalSubmit()) {
     if (interaction.customId === 'rr_create_modal' || interaction.customId.startsWith('rr_edit_modal_')) {
       const isEdit = interaction.customId.startsWith('rr_edit_modal_');
