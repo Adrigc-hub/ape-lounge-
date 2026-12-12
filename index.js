@@ -224,8 +224,26 @@ function parseRolePairs(guild, pairsText) {
   return { roleMap, lines };
 }
 
+function toRoman(num) {
+  if (!Number.isInteger(num) || num < 1 || num > 3999) return null;
+  const vals = [
+    [1000, 'M'], [900, 'CM'], [500, 'D'], [400, 'CD'],
+    [100, 'C'], [90, 'XC'], [50, 'L'], [40, 'XL'],
+    [10, 'X'], [9, 'IX'], [5, 'V'], [4, 'IV'], [1, 'I']
+  ];
+  let n = num;
+  let out = '';
+  for (const [v, sym] of vals) {
+    while (n >= v) {
+      out += sym;
+      n -= v;
+    }
+  }
+  return out;
+}
+
 // ==========================================
-// SLASH COMMANDS (95+ COMMANDS IN ENGLISH)
+// SLASH COMMANDS (120+ COMMANDS IN ENGLISH)
 // ==========================================
 const commandBuilders = [
   // Core & Systems
@@ -256,6 +274,7 @@ const commandBuilders = [
     .setDescription('See how many messages you or another user has written')
     .addUserOption(opt => opt.setName('user').setDescription('User to check')),
   new SlashCommandBuilder().setName('members').setDescription('Show total members, humans, and bots in this server'),
+  new SlashCommandBuilder().setName('membercount').setDescription('Quick member count summary'),
   new SlashCommandBuilder().setName('serverstats').setDescription('Show complete server statistics'),
   new SlashCommandBuilder().setName('uptime').setDescription('Show how long Ape Lounge has been running'),
   new SlashCommandBuilder().setName('invitebot').setDescription('Get the invite link for Ape Lounge'),
@@ -272,6 +291,7 @@ const commandBuilders = [
   // Info Commands
   new SlashCommandBuilder().setName('help').setDescription('Show all available bot commands'),
   new SlashCommandBuilder().setName('ping').setDescription('Check bot latency and API response time'),
+  new SlashCommandBuilder().setName('botping').setDescription('Detailed latency & heartbeat report'),
   new SlashCommandBuilder().setName('serverinfo').setDescription('Display detailed information about this server'),
   new SlashCommandBuilder().setName('botinfo').setDescription('Display bot stats and uptime'),
   new SlashCommandBuilder()
@@ -291,14 +311,27 @@ const commandBuilders = [
     .setDescription('Inspect details of a role')
     .addRoleOption(opt => opt.setName('role').setDescription('Role to inspect').setRequired(true)),
   new SlashCommandBuilder()
+    .setName('roleid')
+    .setDescription('Get the exact ID of a role')
+    .addRoleOption(opt => opt.setName('role').setDescription('Role').setRequired(true)),
+  new SlashCommandBuilder()
     .setName('channelinfo')
     .setDescription('Inspect details of a channel')
     .addChannelOption(opt => opt.setName('channel').setDescription('Channel to inspect')),
+  new SlashCommandBuilder()
+    .setName('channelid')
+    .setDescription('Get the exact ID of a channel')
+    .addChannelOption(opt => opt.setName('channel').setDescription('Channel')),
+  new SlashCommandBuilder()
+    .setName('userid')
+    .setDescription('Get the exact Discord ID of a user')
+    .addUserOption(opt => opt.setName('user').setDescription('User')),
   new SlashCommandBuilder().setName('boostinfo').setDescription('Check server boost tier and active boosters'),
   new SlashCommandBuilder().setName('emojis').setDescription('List custom emojis in this server'),
   new SlashCommandBuilder().setName('roleslist').setDescription('List roles in this server'),
   new SlashCommandBuilder().setName('slowinfo').setDescription('Check current channel slowmode and lock state'),
   new SlashCommandBuilder().setName('afklist').setDescription('List users currently AFK'),
+  new SlashCommandBuilder().setName('clearafk').setDescription('Clear your active AFK status'),
 
   // OP Moderation & Punishment Commands
   new SlashCommandBuilder()
@@ -306,6 +339,10 @@ const commandBuilders = [
     .setDescription('Ban a member from the server (OP only)')
     .addUserOption(opt => opt.setName('user').setDescription('Member to ban').setRequired(true))
     .addStringOption(opt => opt.setName('reason').setDescription('Reason for the ban')),
+  new SlashCommandBuilder()
+    .setName('checkban')
+    .setDescription('Check if a user ID is banned in this server (OP only)')
+    .addStringOption(opt => opt.setName('userid').setDescription('Discord User ID').setRequired(true)),
   new SlashCommandBuilder()
     .setName('softban')
     .setDescription('Ban and immediately unban to clear 7 days of messages (OP only)')
@@ -393,7 +430,7 @@ const commandBuilders = [
     .addUserOption(opt => opt.setName('user').setDescription('Recipient').setRequired(true))
     .addStringOption(opt => opt.setName('message').setDescription('Message to send').setRequired(true)),
 
-  // Super Useful Utilities
+  // Super Useful Utilities (Original + 25 Ultra Useful Additions)
   new SlashCommandBuilder()
     .setName('poll')
     .setDescription('Create a quick Yes/No poll')
@@ -418,6 +455,9 @@ const commandBuilders = [
     .addIntegerOption(opt => opt.setName('seconds').setDescription('Seconds (1-300)').setRequired(true))
     .addStringOption(opt => opt.setName('label').setDescription('Timer label')),
   new SlashCommandBuilder()
+    .setName('stopwatch')
+    .setDescription('Start a live stopwatch marker with timestamp'),
+  new SlashCommandBuilder()
     .setName('math')
     .setDescription('Calculate a math expression')
     .addStringOption(opt => opt.setName('expression').setDescription('Example: (25 * 4) / 2').setRequired(true)),
@@ -427,6 +467,64 @@ const commandBuilders = [
     .setDescription('Calculate percentage, tip, or discount')
     .addNumberOption(opt => opt.setName('percent').setDescription('Percentage (e.g. 20)').setRequired(true))
     .addNumberOption(opt => opt.setName('value').setDescription('Base number (e.g. 150)').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('percentchange')
+    .setDescription('Calculate percentage increase or decrease between two values')
+    .addNumberOption(opt => opt.setName('old_value').setDescription('Old value').setRequired(true))
+    .addNumberOption(opt => opt.setName('new_value').setDescription('New value').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('splitbill')
+    .setDescription('Split a bill evenly among people')
+    .addNumberOption(opt => opt.setName('total').setDescription('Total amount').setRequired(true))
+    .addIntegerOption(opt => opt.setName('people').setDescription('Number of people (1+)').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('age')
+    .setDescription('Calculate exact age from birth year, month, and day')
+    .addIntegerOption(opt => opt.setName('year').setDescription('Birth year (e.g. 2012)').setRequired(true))
+    .addIntegerOption(opt => opt.setName('month').setDescription('Birth month (1-12)').setRequired(true))
+    .addIntegerOption(opt => opt.setName('day').setDescription('Birth day (1-31)').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('roman')
+    .setDescription('Convert a number (1-3999) to Roman numerals')
+    .addIntegerOption(opt => opt.setName('number').setDescription('Number between 1 and 3999').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('binary')
+    .setDescription('Convert text to binary')
+    .addStringOption(opt => opt.setName('text').setDescription('Text to convert').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('hexencode')
+    .setDescription('Convert text to hexadecimal')
+    .addStringOption(opt => opt.setName('text').setDescription('Text to convert').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('rot13')
+    .setDescription('Apply ROT13 cipher to text')
+    .addStringOption(opt => opt.setName('text').setDescription('Text').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('slug')
+    .setDescription('Turn text into a clean URL-friendly slug')
+    .addStringOption(opt => opt.setName('text').setDescription('Text').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('extracturls')
+    .setDescription('Extract all links/URLs found in text')
+    .addStringOption(opt => opt.setName('text').setDescription('Text containing links').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('randomnum')
+    .setDescription('Generate a random integer between min and max')
+    .addIntegerOption(opt => opt.setName('min').setDescription('Minimum value').setRequired(true))
+    .addIntegerOption(opt => opt.setName('max').setDescription('Maximum value').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('dicepool')
+    .setDescription('Roll multiple dice at once (e.g. 3d6)')
+    .addIntegerOption(opt => opt.setName('count').setDescription('Number of dice (1-20)').setRequired(true))
+    .addIntegerOption(opt => opt.setName('sides').setDescription('Sides per die (2-100)').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('coinflipmany')
+    .setDescription('Flip multiple coins at once (1-25)')
+    .addIntegerOption(opt => opt.setName('amount').setDescription('Number of coins (1-25)').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('tz')
+    .setDescription('Show current time in a UTC offset (e.g. -6 for CST, +0 for UTC)')
+    .addNumberOption(opt => opt.setName('utc_offset').setDescription('UTC offset (-12 to +14)').setRequired(true)),
   new SlashCommandBuilder()
     .setName('tempconvert')
     .setDescription('Convert temperature between Celsius and Fahrenheit')
@@ -504,6 +602,11 @@ const commandBuilders = [
     )
     .addStringOption(opt => opt.setName('content').setDescription('Note text (for Add)')),
   new SlashCommandBuilder()
+    .setName('delnote')
+    .setDescription('Delete one specific note by its number')
+    .addIntegerOption(opt => opt.setName('index').setDescription('Note number (1, 2, 3...)').setRequired(true)),
+  new SlashCommandBuilder().setName('noteinfo').setDescription('Check how many saved notes you have'),
+  new SlashCommandBuilder()
     .setName('todo')
     .setDescription('Manage your personal to-do checklist')
     .addStringOption(opt =>
@@ -511,6 +614,11 @@ const commandBuilders = [
         .addChoices({ name: 'Add', value: 'add' }, { name: 'List', value: 'list' }, { name: 'Done/Clear', value: 'clear' })
     )
     .addStringOption(opt => opt.setName('task').setDescription('Task description (for Add)')),
+  new SlashCommandBuilder()
+    .setName('deltodo')
+    .setDescription('Delete one specific task by its number')
+    .addIntegerOption(opt => opt.setName('index').setDescription('Task number (1, 2, 3...)').setRequired(true)),
+  new SlashCommandBuilder().setName('todoinfo').setDescription('Check how many tasks are on your to-do list'),
   new SlashCommandBuilder()
     .setName('pick')
     .setDescription('Pick one random item from comma-separated choices')
@@ -618,7 +726,7 @@ const allCommandNames = commandBuilders.map(c => c.name);
 const commandsJSON = commandBuilders.map(c => c.toJSON());
 
 const OP_STAFF_COMMANDS = new Set([
-  'dashboard', 'edit-reaction-roles', 'ban', 'softban', 'tempban', 'unban',
+  'dashboard', 'edit-reaction-roles', 'ban', 'checkban', 'softban', 'tempban', 'unban',
   'kick', 'timeout', 'untimeout', 'warn', 'warnings', 'clearwarns', 'purge',
   'purgeuser', 'slowmode', 'lock', 'unlock', 'nick', 'role', 'vcmove', 'vckick',
   'dm', 'announce', 'say', 'threadcreate'
@@ -1036,7 +1144,6 @@ client.on('messageCreate', async (message) => {
   const db = loadDB();
   const cfg = getGuildConfig(db, message.guild.id);
 
-  // Track messages written per user
   cfg.messageCounts[message.author.id] = (cfg.messageCounts[message.author.id] || 0) + 1;
   saveDB(db);
 
@@ -1149,7 +1256,6 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply({ content: `🔴 The command \`/${cmd}\` is currently disabled in the Web Dashboard.`, ephemeral: true });
     }
 
-    // Block self-punishment on moderation commands
     const targetUserOption = interaction.options.getUser('user');
     if (SELF_PUNISH_BLOCKED.has(cmd) && targetUserOption && targetUserOption.id === interaction.user.id) {
       return interaction.reply({
@@ -1161,7 +1267,7 @@ client.on('interactionCreate', async (interaction) => {
     // /invites
     if (cmd === 'invites') {
       const target = interaction.options.getUser('user') || interaction.user;
-      let trackedJoins = cfg.inviteCounts[target.id] || 0;
+      const trackedJoins = cfg.inviteCounts[target.id] || 0;
       let activeInviteUses = 0;
 
       try {
@@ -1200,8 +1306,8 @@ client.on('interactionCreate', async (interaction) => {
       });
     }
 
-    // /members
-    if (cmd === 'members') {
+    // /members & /membercount
+    if (cmd === 'members' || cmd === 'membercount') {
       await interaction.guild.members.fetch().catch(() => {});
       const total = interaction.guild.memberCount;
       const bots = interaction.guild.members.cache.filter(m => m.user.bot).size;
@@ -1406,6 +1512,13 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply(`🔨 **${user.tag}** has been banned. Reason: *${reason}*`);
     }
 
+    if (cmd === 'checkban') {
+      const userId = interaction.options.getString('userid').trim();
+      const banInfo = await interaction.guild.bans.fetch(userId).catch(() => null);
+      if (!banInfo) return interaction.reply({ content: `✅ User ID \`${userId}\` is **not** banned.`, ephemeral: true });
+      return interaction.reply({ content: `🔨 User **${banInfo.user.tag}** (\`${userId}\`) is banned. Reason: *${banInfo.reason || 'None'}*`, ephemeral: true });
+    }
+
     if (cmd === 'softban') {
       const user = interaction.options.getUser('user');
       const reason = interaction.options.getString('reason') || 'Softban cleanup';
@@ -1515,6 +1628,11 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply({ content: entries.length ? `💤 **AFK Users:**\n${entries.join('\n')}` : '✅ Nobody is currently AFK.', ephemeral: true });
     }
 
+    if (cmd === 'clearafk') {
+      afkUsers.delete(interaction.user.id);
+      return interaction.reply({ content: '✅ Your AFK status has been cleared.', ephemeral: true });
+    }
+
     if (cmd === 'lock' || cmd === 'unlock') {
       const locking = cmd === 'lock';
       await interaction.channel.permissionOverwrites.edit(interaction.guild.roles.everyone, { SendMessages: !locking });
@@ -1562,11 +1680,18 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply(`🔇 Disconnected **${user.tag}** from voice.`);
     }
 
+    // /dm with sender signature
     if (cmd === 'dm') {
       const user = interaction.options.getUser('user');
       const text = interaction.options.getString('message');
-      const sent = await user.send(`📩 Message from **${interaction.guild.name}**:\n${text}`).catch(() => null);
-      return interaction.reply({ content: sent ? `✅ Sent DM to **${user.tag}**.` : `❌ Could not DM **${user.tag}**.`, ephemeral: true });
+      const senderName = actorMember?.displayName || interaction.user.username;
+      const sent = await user.send(
+        `📩 Message from **${interaction.guild.name}**:\n${text}\n\n[sent by *${senderName}*]`
+      ).catch(() => null);
+      return interaction.reply({
+        content: sent ? `✅ Sent DM to **${user.tag}** ([sent by *${senderName}*]).` : `❌ Could not DM **${user.tag}**.`,
+        ephemeral: true
+      });
     }
 
     // Info & Server commands
@@ -1577,14 +1702,20 @@ client.on('interactionCreate', async (interaction) => {
           .setColor(0x5865F2)
           .setDescription(`Total commands available: **${allCommandNames.length}**`)
           .addFields(
-            { name: '📈 Activity & Server', value: '`/invites`, `/messages`, `/members`, `/serverstats`, `/uptime`, `/invitebot`, `/rolecheck`, `/perms`, `/whois`, `/serverinfo`, `/botinfo`, `/userinfo`, `/avatar`, `/banner`, `/roleinfo`, `/channelinfo`, `/boostinfo`, `/emojis`, `/roleslist`, `/slowinfo`, `/afklist`' },
-            { name: '🛡️ OP & Systems', value: '`/dashboard`, `/reaction-roles`, `/edit-reaction-roles`, `/apply`, `/ban`, `/softban`, `/tempban`, `/unban`, `/kick`, `/timeout`, `/untimeout`, `/warn`, `/warnings`, `/clearwarns`, `/purge`, `/purgeuser`, `/slowmode`, `/lock`, `/unlock`, `/nick`, `/role`, `/vcmove`, `/vckick`, `/dm`, `/announce`, `/say`, `/threadcreate`' },
-            { name: '🧰 Tools & Fun', value: '`/poll`, `/remind`, `/timer`, `/math`, `/snipe`, `/calc`, `/tempconvert`, `/unitconvert`, `/unix`, `/uuid`, `/password`, `/hash`, `/base64`, `/color`, `/wordcount`, `/reverse`, `/uppercase`, `/lowercase`, `/embed`, `/note`, `/todo`, `/pick`, `/teams`, `/countdown`, `/afk`, `/qr`, `/shorten`, `/jsonfmt`, `/pinghost`, `/inviteinfo`, `/talk`, `/8ball`, `/coinflip`, `/roll`, `/rps`, `/joke`, `/fact`, `/quote`, `/roast`, `/compliment`, `/rate`, `/ship`, `/trivia`, `/riddle`, `/emojify`, `/clap`, `/mock`, `/choose`, `/fortune`, `/slots`' }
+            { name: '📈 Activity & Server', value: '`/invites`, `/messages`, `/members`, `/membercount`, `/serverstats`, `/uptime`, `/invitebot`, `/rolecheck`, `/perms`, `/whois`, `/serverinfo`, `/botinfo`, `/userinfo`, `/avatar`, `/banner`, `/roleinfo`, `/roleid`, `/channelinfo`, `/channelid`, `/userid`, `/boostinfo`, `/emojis`, `/roleslist`, `/slowinfo`, `/afklist`, `/clearafk`' },
+            { name: '🛡️ OP & Systems', value: '`/dashboard`, `/reaction-roles`, `/edit-reaction-roles`, `/apply`, `/ban`, `/checkban`, `/softban`, `/tempban`, `/unban`, `/kick`, `/timeout`, `/untimeout`, `/warn`, `/warnings`, `/clearwarns`, `/purge`, `/purgeuser`, `/slowmode`, `/lock`, `/unlock`, `/nick`, `/role`, `/vcmove`, `/vckick`, `/dm`, `/announce`, `/say`, `/threadcreate`' },
+            { name: '🧰 Tools & Fun', value: '`/poll`, `/remind`, `/timer`, `/stopwatch`, `/math`, `/snipe`, `/calc`, `/percentchange`, `/splitbill`, `/age`, `/roman`, `/binary`, `/hexencode`, `/rot13`, `/slug`, `/extracturls`, `/randomnum`, `/dicepool`, `/coinflipmany`, `/tz`, `/tempconvert`, `/unitconvert`, `/unix`, `/uuid`, `/password`, `/hash`, `/base64`, `/color`, `/wordcount`, `/reverse`, `/uppercase`, `/lowercase`, `/embed`, `/note`, `/delnote`, `/noteinfo`, `/todo`, `/deltodo`, `/todoinfo`, `/pick`, `/teams`, `/countdown`, `/afk`, `/qr`, `/shorten`, `/jsonfmt`, `/pinghost`, `/inviteinfo`, `/talk`, `/8ball`, `/coinflip`, `/roll`, `/rps`, `/joke`, `/fact`, `/quote`, `/roast`, `/compliment`, `/rate`, `/ship`, `/trivia`, `/riddle`, `/emojify`, `/clap`, `/mock`, `/choose`, `/fortune`, `/slots`' }
           )]
       });
     }
 
     if (cmd === 'ping') return interaction.reply(`🏓 Pong! WebSocket latency: **${client.ws.ping}ms**`);
+
+    if (cmd === 'botping') {
+      const sent = await interaction.reply({ content: '📡 Measuring latency...', fetchReply: true });
+      const roundtrip = sent.createdTimestamp - interaction.createdTimestamp;
+      return interaction.editReply(`📡 **Roundtrip:** **${roundtrip}ms** | **WS Heartbeat:** **${client.ws.ping}ms**`);
+    }
 
     if (cmd === 'serverinfo') {
       const g = interaction.guild;
@@ -1631,6 +1762,21 @@ client.on('interactionCreate', async (interaction) => {
             { name: 'Joined', value: member ? `<t:${Math.floor(member.joinedTimestamp / 1000)}:R>` : 'N/A', inline: true }
           )]
       });
+    }
+
+    if (cmd === 'userid') {
+      const u = interaction.options.getUser('user') || interaction.user;
+      return interaction.reply({ content: `🆔 ID for **${u.tag}**: \`${u.id}\``, ephemeral: true });
+    }
+
+    if (cmd === 'roleid') {
+      const r = interaction.options.getRole('role');
+      return interaction.reply({ content: `🏷️ ID for **${r.name}**: \`${r.id}\``, ephemeral: true });
+    }
+
+    if (cmd === 'channelid') {
+      const c = interaction.options.getChannel('channel') || interaction.channel;
+      return interaction.reply({ content: `📌 ID for **#${c.name}**: \`${c.id}\``, ephemeral: true });
     }
 
     if (cmd === 'avatar') {
@@ -1725,6 +1871,11 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply(`⏲️ Timer **${label}** set for **${secs} second(s)**.`);
     }
 
+    if (cmd === 'stopwatch') {
+      const nowSec = Math.floor(Date.now() / 1000);
+      return interaction.reply(`⏱️ Stopwatch started: <t:${nowSec}:R> (\`<t:${nowSec}:R>\`)`);
+    }
+
     if (cmd === 'math') {
       const expr = interaction.options.getString('expression');
       if (!/^[0-9+\-*/().\s%]+$/.test(expr)) return interaction.reply({ content: '❌ Invalid math expression.', ephemeral: true });
@@ -1748,6 +1899,110 @@ client.on('interactionCreate', async (interaction) => {
       const val = interaction.options.getNumber('value');
       const res = (pct / 100) * val;
       return interaction.reply(`📐 **${pct}%** of **${val}** = **${res}** (Plus: ${val + res} | Minus: ${val - res})`);
+    }
+
+    if (cmd === 'percentchange') {
+      const oldVal = interaction.options.getNumber('old_value');
+      const newVal = interaction.options.getNumber('new_value');
+      if (oldVal === 0) return interaction.reply({ content: '❌ Old value cannot be 0.', ephemeral: true });
+      const diff = newVal - oldVal;
+      const pct = ((diff / Math.abs(oldVal)) * 100).toFixed(2);
+      return interaction.reply(`📈 Change from **${oldVal}** to **${newVal}**: **${diff >= 0 ? '+' : ''}${pct}%** (${diff >= 0 ? '+' : ''}${diff})`);
+    }
+
+    if (cmd === 'splitbill') {
+      const total = interaction.options.getNumber('total');
+      const people = Math.max(1, interaction.options.getInteger('people'));
+      return interaction.reply(`🧾 Total **${total.toFixed(2)}** ÷ **${people}** people = **${(total / people).toFixed(2)}** each.`);
+    }
+
+    if (cmd === 'age') {
+      const y = interaction.options.getInteger('year');
+      const m = interaction.options.getInteger('month');
+      const d = interaction.options.getInteger('day');
+      const birth = new Date(y, m - 1, d);
+      if (isNaN(birth.getTime()) || birth > new Date()) {
+        return interaction.reply({ content: '❌ Enter a valid past birth date.', ephemeral: true });
+      }
+      const today = new Date();
+      let age = today.getFullYear() - y;
+      const monthDiff = today.getMonth() - (m - 1);
+      if (monthDiff < 0 || (monthDiff === 0 && today.getDate() < d)) age--;
+      return interaction.reply(`🎂 Age: **${age}** year(s) old.`);
+    }
+
+    if (cmd === 'roman') {
+      const num = interaction.options.getInteger('number');
+      const rom = toRoman(num);
+      if (!rom) return interaction.reply({ content: '❌ Enter an integer from 1 to 3999.', ephemeral: true });
+      return interaction.reply(`🏛️ **${num}** = **${rom}**`);
+    }
+
+    if (cmd === 'binary') {
+      const bin = interaction.options.getString('text').split('').map(c => c.charCodeAt(0).toString(2).padStart(8, '0')).join(' ');
+      return interaction.reply(`💻 \`${bin.slice(0, 1900)}\``);
+    }
+
+    if (cmd === 'hexencode') {
+      const hex = Buffer.from(interaction.options.getString('text'), 'utf8').toString('hex');
+      return interaction.reply(`🔢 \`${hex.slice(0, 1900)}\``);
+    }
+
+    if (cmd === 'rot13') {
+      const out = interaction.options.getString('text').replace(/[a-zA-Z]/g, ch => {
+        const base = ch <= 'Z' ? 65 : 97;
+        return String.fromCharCode(((ch.charCodeAt(0) - base + 13) % 26) + base);
+      });
+      return interaction.reply(`🔄 \`${out.slice(0, 1900)}\``);
+    }
+
+    if (cmd === 'slug') {
+      const slug = interaction.options.getString('text').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+      return interaction.reply(`🔗 \`${slug || 'empty'}\``);
+    }
+
+    if (cmd === 'extracturls') {
+      const matches = interaction.options.getString('text').match(/https?:\/\/[^\s]+/gi) || [];
+      return interaction.reply({
+        content: matches.length ? `🔎 Found URLs:\n${matches.slice(0, 15).join('\n')}` : '❌ No URLs found in text.',
+        ephemeral: true
+      });
+    }
+
+    if (cmd === 'randomnum') {
+      const min = interaction.options.getInteger('min');
+      const max = interaction.options.getInteger('max');
+      if (min > max) return interaction.reply({ content: '❌ Min must be less than or equal to max.', ephemeral: true });
+      const n = Math.floor(Math.random() * (max - min + 1)) + min;
+      return interaction.reply(`🔢 Random number (${min}–${max}): **${n}**`);
+    }
+
+    if (cmd === 'dicepool') {
+      const count = Math.min(20, Math.max(1, interaction.options.getInteger('count')));
+      const sides = Math.min(100, Math.max(2, interaction.options.getInteger('sides')));
+      const rolls = Array.from({ length: count }, () => Math.floor(Math.random() * sides) + 1);
+      const sum = rolls.reduce((a, b) => a + b, 0);
+      return interaction.reply(`🎲 **${count}d${sides}:** [ ${rolls.join(', ')} ] → Sum: **${sum}**`);
+    }
+
+    if (cmd === 'coinflipmany') {
+      const amount = Math.min(25, Math.max(1, interaction.options.getInteger('amount')));
+      let heads = 0;
+      let tails = 0;
+      const flips = Array.from({ length: amount }, () => {
+        const isH = Math.random() < 0.5;
+        if (isH) heads++;
+        else tails++;
+        return isH ? 'H' : 'T';
+      });
+      return interaction.reply(`🪙 **${amount} Flips:** ${flips.join(' ')} — **Heads:** ${heads} | **Tails:** ${tails}`);
+    }
+
+    if (cmd === 'tz') {
+      const offset = interaction.options.getNumber('utc_offset');
+      if (offset < -12 || offset > 14) return interaction.reply({ content: '❌ Offset must be between -12 and +14.', ephemeral: true });
+      const shifted = new Date(Date.now() + offset * 3600 * 1000);
+      return interaction.reply(`🌍 UTC${offset >= 0 ? `+${offset}` : offset}: **${shifted.toUTCString().replace('GMT', '')}**`);
     }
 
     if (cmd === 'tempconvert') {
@@ -1841,6 +2096,21 @@ client.on('interactionCreate', async (interaction) => {
       }
     }
 
+    if (cmd === 'delnote') {
+      const idx = interaction.options.getInteger('index') - 1;
+      const uid = interaction.user.id;
+      cfg.notes[uid] = cfg.notes[uid] || [];
+      if (idx < 0 || idx >= cfg.notes[uid].length) return interaction.reply({ content: '❌ Invalid note number.', ephemeral: true });
+      const [removed] = cfg.notes[uid].splice(idx, 1);
+      saveDB(db);
+      return interaction.reply({ content: `🗑️ Deleted note: *${removed}*`, ephemeral: true });
+    }
+
+    if (cmd === 'noteinfo') {
+      const count = (cfg.notes[interaction.user.id] || []).length;
+      return interaction.reply({ content: `🗒️ You have **${count}** saved note(s).`, ephemeral: true });
+    }
+
     if (cmd === 'todo') {
       const action = interaction.options.getString('action');
       const uid = interaction.user.id;
@@ -1859,6 +2129,21 @@ client.on('interactionCreate', async (interaction) => {
         saveDB(db);
         return interaction.reply({ content: '🎉 Cleared your to-do list!', ephemeral: true });
       }
+    }
+
+    if (cmd === 'deltodo') {
+      const idx = interaction.options.getInteger('index') - 1;
+      const uid = interaction.user.id;
+      cfg.todos[uid] = cfg.todos[uid] || [];
+      if (idx < 0 || idx >= cfg.todos[uid].length) return interaction.reply({ content: '❌ Invalid task number.', ephemeral: true });
+      const [removed] = cfg.todos[uid].splice(idx, 1);
+      saveDB(db);
+      return interaction.reply({ content: `✅ Removed task: *${removed}*`, ephemeral: true });
+    }
+
+    if (cmd === 'todoinfo') {
+      const count = (cfg.todos[interaction.user.id] || []).length;
+      return interaction.reply({ content: `📋 You have **${count}** active task(s).`, ephemeral: true });
     }
 
     if (cmd === 'pick') {
