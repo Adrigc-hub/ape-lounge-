@@ -36,7 +36,7 @@ if (!TOKEN || !CLIENT_ID) {
 }
 
 // ==========================================
-// ALLOWED STAFF ROLES & PERMISSION CHECKS
+// LIVE ROLE & PERMISSION DETECTION
 // ==========================================
 const ALLOWED_STAFF_ROLES = [
   'co owner',
@@ -46,12 +46,31 @@ const ALLOWED_STAFF_ROLES = [
   "kurixxa's helper"
 ];
 
-function hasAuthorizedRole(member) {
+const OP_DISCORD_PERMS = [
+  PermissionFlagsBits.Administrator,
+  PermissionFlagsBits.BanMembers,
+  PermissionFlagsBits.KickMembers,
+  PermissionFlagsBits.ModerateMembers,
+  PermissionFlagsBits.ManageGuild,
+  PermissionFlagsBits.ManageRoles,
+  PermissionFlagsBits.ManageChannels
+];
+
+async function fetchFreshMember(guild, userId) {
+  if (!guild || !userId) return null;
+  return await guild.members.fetch({ user: userId, force: true }).catch(() => guild.members.cache.get(userId) || null);
+}
+
+function hasAuthorizedRoleOrPerm(member) {
   if (!member) return false;
   if (member.guild && member.guild.ownerId === member.id) return true;
-  return member.roles.cache.some(role =>
+
+  const hasNamedRole = member.roles?.cache?.some(role =>
     ALLOWED_STAFF_ROLES.includes(role.name.toLowerCase().trim())
   );
+  if (hasNamedRole) return true;
+
+  return OP_DISCORD_PERMS.some(perm => member.permissions?.has(perm));
 }
 
 // ==========================================
@@ -87,7 +106,7 @@ async function drainRoleQueue() {
         if (attempt < 3) await new Promise(r => setTimeout(r, waitMs));
       }
     }
-    await new Promise(r => setTimeout(r, 160));
+    await new Promise(r => setTimeout(r, 150));
     resolve(true);
   }
 
@@ -151,13 +170,18 @@ function getGuildConfig(db, guildId) {
       warns: {},
       notes: {},
       todos: {},
+      messageCounts: {},
+      inviteCounts: {},
       reactionRoles: {}
     };
     saveDB(db);
   } else {
-    db.guilds[guildId].notes = db.guilds[guildId].notes || {};
-    db.guilds[guildId].todos = db.guilds[guildId].todos || {};
-    const rr = db.guilds[guildId].reactionRoles || {};
+    const g = db.guilds[guildId];
+    g.notes = g.notes || {};
+    g.todos = g.todos || {};
+    g.messageCounts = g.messageCounts || {};
+    g.inviteCounts = g.inviteCounts || {};
+    const rr = g.reactionRoles || {};
     for (const [msgId, val] of Object.entries(rr)) {
       if (val && !val.roles) {
         rr[msgId] = {
@@ -201,11 +225,11 @@ function parseRolePairs(guild, pairsText) {
 }
 
 // ==========================================
-// SLASH COMMANDS (80+ COMMANDS IN ENGLISH)
+// SLASH COMMANDS (95+ COMMANDS IN ENGLISH)
 // ==========================================
 const commandBuilders = [
   // Core & Systems
-  new SlashCommandBuilder().setName('dashboard').setDescription('Open the Web App Dashboard (Authorized roles only)'),
+  new SlashCommandBuilder().setName('dashboard').setDescription('Open the Web App Dashboard (OP roles & permissions only)'),
   new SlashCommandBuilder()
     .setName('reaction-roles')
     .setDescription('Create a reaction role panel in this channel')
@@ -219,11 +243,33 @@ const commandBuilders = [
           { name: 'Template: Platforms (PC / Mobile / VR)', value: 'platform' }
         )
     ),
-  new SlashCommandBuilder().setName('edit-reaction-roles').setDescription('Pick and edit a reaction role panel from this channel (Authorized roles only)'),
+  new SlashCommandBuilder().setName('edit-reaction-roles').setDescription('Pick and edit a reaction role panel from this channel (OP only)'),
   new SlashCommandBuilder().setName('apply').setDescription('Submit an application (Staff, Beta Tester, etc.)'),
 
-  // Server & Member Info
+  // Activity, Invites & Server Stats
+  new SlashCommandBuilder()
+    .setName('invites')
+    .setDescription('See how many people joined thanks to you or another user')
+    .addUserOption(opt => opt.setName('user').setDescription('User to check')),
+  new SlashCommandBuilder()
+    .setName('messages')
+    .setDescription('See how many messages you or another user has written')
+    .addUserOption(opt => opt.setName('user').setDescription('User to check')),
   new SlashCommandBuilder().setName('members').setDescription('Show total members, humans, and bots in this server'),
+  new SlashCommandBuilder().setName('serverstats').setDescription('Show complete server statistics'),
+  new SlashCommandBuilder().setName('uptime').setDescription('Show how long Ape Lounge has been running'),
+  new SlashCommandBuilder().setName('invitebot').setDescription('Get the invite link for Ape Lounge'),
+  new SlashCommandBuilder()
+    .setName('rolecheck')
+    .setDescription('Inspect a member\'s roles and OP permission status')
+    .addUserOption(opt => opt.setName('user').setDescription('Member to check')),
+  new SlashCommandBuilder().setName('perms').setDescription('Check your permissions in this channel'),
+  new SlashCommandBuilder()
+    .setName('whois')
+    .setDescription('Full profile card of a member')
+    .addUserOption(opt => opt.setName('user').setDescription('Member to inspect')),
+
+  // Info Commands
   new SlashCommandBuilder().setName('help').setDescription('Show all available bot commands'),
   new SlashCommandBuilder().setName('ping').setDescription('Check bot latency and API response time'),
   new SlashCommandBuilder().setName('serverinfo').setDescription('Display detailed information about this server'),
@@ -251,64 +297,71 @@ const commandBuilders = [
   new SlashCommandBuilder().setName('boostinfo').setDescription('Check server boost tier and active boosters'),
   new SlashCommandBuilder().setName('emojis').setDescription('List custom emojis in this server'),
   new SlashCommandBuilder().setName('roleslist').setDescription('List roles in this server'),
+  new SlashCommandBuilder().setName('slowinfo').setDescription('Check current channel slowmode and lock state'),
+  new SlashCommandBuilder().setName('afklist').setDescription('List users currently AFK'),
 
-  // Moderation & OP Commands (Authorized roles only)
+  // OP Moderation & Punishment Commands
   new SlashCommandBuilder()
     .setName('ban')
-    .setDescription('Ban a member from the server (Authorized roles only)')
+    .setDescription('Ban a member from the server (OP only)')
     .addUserOption(opt => opt.setName('user').setDescription('Member to ban').setRequired(true))
     .addStringOption(opt => opt.setName('reason').setDescription('Reason for the ban')),
   new SlashCommandBuilder()
     .setName('softban')
-    .setDescription('Ban and immediately unban to clear 7 days of messages (Authorized roles only)')
+    .setDescription('Ban and immediately unban to clear 7 days of messages (OP only)')
     .addUserOption(opt => opt.setName('user').setDescription('Member to softban').setRequired(true))
     .addStringOption(opt => opt.setName('reason').setDescription('Reason')),
   new SlashCommandBuilder()
     .setName('kick')
-    .setDescription('Kick a member from the server (Authorized roles only)')
+    .setDescription('Kick a member from the server (OP only)')
     .addUserOption(opt => opt.setName('user').setDescription('Member to kick').setRequired(true))
     .addStringOption(opt => opt.setName('reason').setDescription('Reason for the kick')),
   new SlashCommandBuilder()
     .setName('timeout')
-    .setDescription('Temporarily timeout a member (Authorized roles only)')
+    .setDescription('Temporarily timeout a member (OP only)')
     .addUserOption(opt => opt.setName('user').setDescription('Member to timeout').setRequired(true))
     .addIntegerOption(opt => opt.setName('minutes').setDescription('Duration in minutes').setRequired(true))
     .addStringOption(opt => opt.setName('reason').setDescription('Reason for timeout')),
   new SlashCommandBuilder()
     .setName('untimeout')
-    .setDescription('Remove timeout from a member (Authorized roles only)')
+    .setDescription('Remove timeout from a member (OP only)')
     .addUserOption(opt => opt.setName('user').setDescription('Member to untimeout').setRequired(true)),
   new SlashCommandBuilder()
     .setName('warn')
-    .setDescription('Issue a warning to a member (Authorized roles only)')
+    .setDescription('Issue a warning to a member (OP only)')
     .addUserOption(opt => opt.setName('user').setDescription('Member to warn').setRequired(true))
     .addStringOption(opt => opt.setName('reason').setDescription('Reason for warning').setRequired(true)),
   new SlashCommandBuilder()
     .setName('warnings')
-    .setDescription('View all warnings for a member (Authorized roles only)')
+    .setDescription('View all warnings for a member (OP only)')
     .addUserOption(opt => opt.setName('user').setDescription('Member to check').setRequired(true)),
   new SlashCommandBuilder()
     .setName('clearwarns')
-    .setDescription('Clear all warnings for a member (Authorized roles only)')
+    .setDescription('Clear all warnings for a member (OP only)')
     .addUserOption(opt => opt.setName('user').setDescription('Member to clear').setRequired(true)),
   new SlashCommandBuilder()
     .setName('purge')
-    .setDescription('Delete multiple messages at once (1-100) (Authorized roles only)')
+    .setDescription('Delete multiple messages at once (1-100) (OP only)')
     .addIntegerOption(opt => opt.setName('amount').setDescription('Number of messages (1-100)').setRequired(true)),
   new SlashCommandBuilder()
+    .setName('purgeuser')
+    .setDescription('Delete recent messages from a specific user in this channel (OP only)')
+    .addUserOption(opt => opt.setName('user').setDescription('Target user').setRequired(true))
+    .addIntegerOption(opt => opt.setName('limit').setDescription('Messages to scan (1-100, default 50)')),
+  new SlashCommandBuilder()
     .setName('slowmode')
-    .setDescription('Set slowmode delay in the current channel (Authorized roles only)')
+    .setDescription('Set slowmode delay in the current channel (OP only)')
     .addIntegerOption(opt => opt.setName('seconds').setDescription('Delay in seconds (0 to disable)').setRequired(true)),
-  new SlashCommandBuilder().setName('lock').setDescription('Lock the current channel for @everyone (Authorized roles only)'),
-  new SlashCommandBuilder().setName('unlock').setDescription('Unlock the current channel for @everyone (Authorized roles only)'),
+  new SlashCommandBuilder().setName('lock').setDescription('Lock the current channel for @everyone (OP only)'),
+  new SlashCommandBuilder().setName('unlock').setDescription('Unlock the current channel for @everyone (OP only)'),
   new SlashCommandBuilder()
     .setName('nick')
-    .setDescription('Change a member nickname (Authorized roles only)')
+    .setDescription('Change a member nickname (OP only)')
     .addUserOption(opt => opt.setName('user').setDescription('Target member').setRequired(true))
     .addStringOption(opt => opt.setName('nickname').setDescription('New nickname (leave empty to reset)')),
   new SlashCommandBuilder()
     .setName('role')
-    .setDescription('Add or remove a role from a member (Authorized roles only)')
+    .setDescription('Add or remove a role from a member (OP only)')
     .addStringOption(opt =>
       opt.setName('action').setDescription('Add or remove').setRequired(true)
         .addChoices({ name: 'Add', value: 'add' }, { name: 'Remove', value: 'remove' })
@@ -317,23 +370,28 @@ const commandBuilders = [
     .addRoleOption(opt => opt.setName('role').setDescription('Role to toggle').setRequired(true)),
   new SlashCommandBuilder()
     .setName('tempban')
-    .setDescription('Ban a user for X minutes then unban automatically (Authorized roles only)')
+    .setDescription('Ban a user for X minutes then unban automatically (OP only)')
     .addUserOption(opt => opt.setName('user').setDescription('User to tempban').setRequired(true))
     .addIntegerOption(opt => opt.setName('minutes').setDescription('Ban duration in minutes').setRequired(true))
     .addStringOption(opt => opt.setName('reason').setDescription('Reason')),
   new SlashCommandBuilder()
     .setName('unban')
-    .setDescription('Unban a user by their User ID (Authorized roles only)')
+    .setDescription('Unban a user by their User ID (OP only)')
     .addStringOption(opt => opt.setName('userid').setDescription('Discord User ID').setRequired(true)),
   new SlashCommandBuilder()
     .setName('vcmove')
-    .setDescription('Move a member to another voice channel (Authorized roles only)')
+    .setDescription('Move a member to another voice channel (OP only)')
     .addUserOption(opt => opt.setName('user').setDescription('Member in voice').setRequired(true))
     .addChannelOption(opt => opt.setName('channel').setDescription('Destination voice channel').addChannelTypes(ChannelType.GuildVoice).setRequired(true)),
   new SlashCommandBuilder()
     .setName('vckick')
-    .setDescription('Disconnect a member from their current voice channel (Authorized roles only)')
+    .setDescription('Disconnect a member from their current voice channel (OP only)')
     .addUserOption(opt => opt.setName('user').setDescription('Member in voice').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('dm')
+    .setDescription('Send a direct message to a user via the bot (OP only)')
+    .addUserOption(opt => opt.setName('user').setDescription('Recipient').setRequired(true))
+    .addStringOption(opt => opt.setName('message').setDescription('Message to send').setRequired(true)),
 
   // Super Useful Utilities
   new SlashCommandBuilder()
@@ -342,18 +400,23 @@ const commandBuilders = [
     .addStringOption(opt => opt.setName('question').setDescription('Poll question').setRequired(true)),
   new SlashCommandBuilder()
     .setName('announce')
-    .setDescription('Send a formatted announcement embed (Authorized roles only)')
+    .setDescription('Send a formatted announcement embed (OP only)')
     .addStringOption(opt => opt.setName('title').setDescription('Announcement title').setRequired(true))
     .addStringOption(opt => opt.setName('message').setDescription('Announcement body').setRequired(true)),
   new SlashCommandBuilder()
     .setName('say')
-    .setDescription('Make the bot send a plain message (Authorized roles only)')
+    .setDescription('Make the bot send a plain message (OP only)')
     .addStringOption(opt => opt.setName('text').setDescription('Message text').setRequired(true)),
   new SlashCommandBuilder()
     .setName('remind')
     .setDescription('Set a quick reminder in minutes')
     .addIntegerOption(opt => opt.setName('minutes').setDescription('Minutes until reminder').setRequired(true))
     .addStringOption(opt => opt.setName('note').setDescription('What to remind you about').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('timer')
+    .setDescription('Set a quick timer in seconds (1-300)')
+    .addIntegerOption(opt => opt.setName('seconds').setDescription('Seconds (1-300)').setRequired(true))
+    .addStringOption(opt => opt.setName('label').setDescription('Timer label')),
   new SlashCommandBuilder()
     .setName('math')
     .setDescription('Calculate a math expression')
@@ -389,9 +452,7 @@ const commandBuilders = [
     .setName('unix')
     .setDescription('Generate Discord relative/full timestamps for now or +X minutes')
     .addIntegerOption(opt => opt.setName('add_minutes').setDescription('Minutes from now (default 0)')),
-  new SlashCommandBuilder()
-    .setName('uuid')
-    .setDescription('Generate a random UUID v4 identifier'),
+  new SlashCommandBuilder().setName('uuid').setDescription('Generate a random UUID v4 identifier'),
   new SlashCommandBuilder()
     .setName('password')
     .setDescription('Generate a strong random password')
@@ -488,7 +549,7 @@ const commandBuilders = [
     .addStringOption(opt => opt.setName('invite').setDescription('Invite code or URL').setRequired(true)),
   new SlashCommandBuilder()
     .setName('threadcreate')
-    .setDescription('Create a public discussion thread in this channel (Authorized roles only)')
+    .setDescription('Create a public discussion thread in this channel (OP only)')
     .addStringOption(opt => opt.setName('name').setDescription('Thread name').setRequired(true)),
 
   // Fun, Games & Talk
@@ -559,9 +620,11 @@ const commandsJSON = commandBuilders.map(c => c.toJSON());
 const OP_STAFF_COMMANDS = new Set([
   'dashboard', 'edit-reaction-roles', 'ban', 'softban', 'tempban', 'unban',
   'kick', 'timeout', 'untimeout', 'warn', 'warnings', 'clearwarns', 'purge',
-  'slowmode', 'lock', 'unlock', 'nick', 'role', 'vcmove', 'vckick',
-  'announce', 'say', 'threadcreate'
+  'purgeuser', 'slowmode', 'lock', 'unlock', 'nick', 'role', 'vcmove', 'vckick',
+  'dm', 'announce', 'say', 'threadcreate'
 ]);
+
+const SELF_PUNISH_BLOCKED = new Set(['ban', 'softban', 'tempban', 'kick', 'timeout', 'warn']);
 
 // ==========================================
 // DISCORD CLIENT
@@ -573,13 +636,69 @@ const client = new Client({
     GatewayIntentBits.MessageContent,
     GatewayIntentBits.GuildMessageReactions,
     GatewayIntentBits.GuildMembers,
-    GatewayIntentBits.GuildVoiceStates
+    GatewayIntentBits.GuildVoiceStates,
+    GatewayIntentBits.GuildInvites
   ],
   partials: [Partials.Message, Partials.Channel, Partials.Reaction]
 });
 
 const snipedMessages = new Map();
 const afkUsers = new Map();
+const inviteCacheByGuild = new Map();
+
+async function snapshotGuildInvites(guild) {
+  try {
+    const invites = await guild.invites.fetch();
+    const map = new Map();
+    for (const inv of invites.values()) {
+      map.set(inv.code, { uses: inv.uses || 0, inviterId: inv.inviter?.id || null });
+    }
+    inviteCacheByGuild.set(guild.id, map);
+  } catch {
+    // Missing Manage Guild permission on bot for invites
+  }
+}
+
+client.on('inviteCreate', (invite) => {
+  if (!invite.guild) return;
+  const map = inviteCacheByGuild.get(invite.guild.id) || new Map();
+  map.set(invite.code, { uses: invite.uses || 0, inviterId: invite.inviter?.id || null });
+  inviteCacheByGuild.set(invite.guild.id, map);
+});
+
+client.on('guildMemberAdd', async (member) => {
+  if (!member.guild) return;
+  const db = loadDB();
+  const cfg = getGuildConfig(db, member.guild.id);
+  const oldMap = inviteCacheByGuild.get(member.guild.id);
+
+  try {
+    const newInvites = await member.guild.invites.fetch();
+    let matchedInviterId = null;
+
+    for (const inv of newInvites.values()) {
+      const prev = oldMap?.get(inv.code);
+      const prevUses = prev ? prev.uses : 0;
+      if ((inv.uses || 0) > prevUses) {
+        matchedInviterId = inv.inviter?.id || prev?.inviterId || null;
+        break;
+      }
+    }
+
+    if (matchedInviterId) {
+      cfg.inviteCounts[matchedInviterId] = (cfg.inviteCounts[matchedInviterId] || 0) + 1;
+      saveDB(db);
+    }
+
+    const updatedMap = new Map();
+    for (const inv of newInvites.values()) {
+      updatedMap.set(inv.code, { uses: inv.uses || 0, inviterId: inv.inviter?.id || null });
+    }
+    inviteCacheByGuild.set(member.guild.id, updatedMap);
+  } catch {
+    // Ignore if bot lacks invite fetch permission
+  }
+});
 
 client.on('messageDelete', (msg) => {
   if (!msg.guild || !msg.content || msg.author?.bot) return;
@@ -593,6 +712,10 @@ client.on('messageDelete', (msg) => {
 
 client.once('ready', async () => {
   console.log(`Bot online as ${client.user.tag}`);
+  for (const guild of client.guilds.cache.values()) {
+    await snapshotGuildInvites(guild);
+  }
+
   const rest = new REST({ version: '10' }).setToken(TOKEN);
   try {
     await rest.put(Routes.applicationCommands(CLIENT_ID), { body: commandsJSON });
@@ -678,7 +801,7 @@ function renderDashboardHTML(guild, cfg, msg = '') {
   <style>
     * { box-sizing: border-box; }
     body { font-family: system-ui, -apple-system, sans-serif; background: #0b0d13; color: #eef1f8; margin: 0; padding: 16px; }
-    .container { max-width: 820px; margin: auto; }
+    .container { max-width: 840px; margin: auto; }
     .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
     h1 { margin: 0; font-size: 22px; color: #8ea1ff; }
     h2 { margin: 0 0 12px; font-size: 18px; color: #fff; }
@@ -709,7 +832,7 @@ function renderDashboardHTML(guild, cfg, msg = '') {
     <div class="header">
       <div>
         <h1>🦍 Ape Lounge Control Center</h1>
-        <p class="muted">Server: <strong>${guild.name}</strong> • Authorized Roles: <code>Co Owner, Owner, Staff, Control, Kurixxa's Helper</code></p>
+        <p class="muted">Server: <strong>${guild.name}</strong> • OP Roles: <code>Co Owner, Owner, Staff, Control, Kurixxa's Helper</code></p>
       </div>
       <a class="btn-ghost" href="/guild/${guild.id}?pass=${encodeURIComponent(DASHBOARD_PASS)}">↻ Refresh</a>
     </div>
@@ -905,10 +1028,17 @@ app.post('/guild/:id/edit-rr', async (req, res) => {
 app.listen(PORT, () => console.log(`Web Dashboard running on port ${PORT}`));
 
 // ==========================================
-// MESSAGE LISTENER (AUTO-MOD + AFK + BETA DETECTOR)
+// MESSAGE LISTENER (MSG COUNTER + AUTO-MOD + AFK + BETA DETECTOR)
 // ==========================================
 client.on('messageCreate', async (message) => {
   if (!message.guild || message.author.bot) return;
+
+  const db = loadDB();
+  const cfg = getGuildConfig(db, message.guild.id);
+
+  // Track messages written per user
+  cfg.messageCounts[message.author.id] = (cfg.messageCounts[message.author.id] || 0) + 1;
+  saveDB(db);
 
   if (afkUsers.has(message.author.id)) {
     afkUsers.delete(message.author.id);
@@ -921,12 +1051,11 @@ client.on('messageCreate', async (message) => {
     }
   }
 
-  const db = loadDB();
-  const cfg = getGuildConfig(db, message.guild.id);
   const contentLower = message.content.toLowerCase();
+  const freshAuthorMember = await fetchFreshMember(message.guild, message.author.id);
 
-  // 1. Auto-Mod
-  if (cfg.automod.enabled && !hasAuthorizedRole(message.member)) {
+  // 1. Auto-Mod (exempts OP roles/permissions)
+  if (cfg.automod.enabled && !hasAuthorizedRoleOrPerm(freshAuthorMember)) {
     const hasBadWord = cfg.automod.badWords.some(word => {
       const regex = new RegExp(`\\b${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
       return regex.test(contentLower);
@@ -961,7 +1090,7 @@ client.on('messageCreate', async (message) => {
         });
         saveDB(db);
 
-        await message.member.timeout(cfg.automod.timeoutMinutes * 60 * 1000, 'Auto-Mod repeated offense').catch(() => {});
+        await freshAuthorMember?.timeout(cfg.automod.timeoutMinutes * 60 * 1000, 'Auto-Mod repeated offense').catch(() => {});
         await message.author.send(
           `🔇 **Punishment Applied in ${message.guild.name}**\n` +
           `You repeated restricted language after your warning. You received a **${cfg.automod.timeoutMinutes}-minute Timeout** and a **/warn** (Total warnings: ${cfg.warns[userId].length}).`
@@ -1004,19 +1133,71 @@ client.on('interactionCreate', async (interaction) => {
   if (!interaction.guild) return;
   const db = loadDB();
   const cfg = getGuildConfig(db, interaction.guild.id);
+  const actorMember = await fetchFreshMember(interaction.guild, interaction.user.id);
 
   if (interaction.isChatInputCommand()) {
     const cmd = interaction.commandName;
 
-    if (OP_STAFF_COMMANDS.has(cmd) && !hasAuthorizedRole(interaction.member)) {
+    if (OP_STAFF_COMMANDS.has(cmd) && !hasAuthorizedRoleOrPerm(actorMember)) {
       return interaction.reply({
-        content: '🚫 OP command locked. Only **Co Owner, Owner, Staff, Control, or Kurixxa\'s Helper** can use `/' + cmd + '`.',
+        content: '🚫 OP command locked. Requires **Co Owner, Owner, Staff, Control, Kurixxa\'s Helper**, or OP server permissions.',
         ephemeral: true
       });
     }
 
     if (cmd !== 'dashboard' && cfg.disabledCommands.includes(cmd)) {
       return interaction.reply({ content: `🔴 The command \`/${cmd}\` is currently disabled in the Web Dashboard.`, ephemeral: true });
+    }
+
+    // Block self-punishment on moderation commands
+    const targetUserOption = interaction.options.getUser('user');
+    if (SELF_PUNISH_BLOCKED.has(cmd) && targetUserOption && targetUserOption.id === interaction.user.id) {
+      return interaction.reply({
+        content: `❌ You cannot use \`/${cmd}\` on yourself!`,
+        ephemeral: true
+      });
+    }
+
+    // /invites
+    if (cmd === 'invites') {
+      const target = interaction.options.getUser('user') || interaction.user;
+      let trackedJoins = cfg.inviteCounts[target.id] || 0;
+      let activeInviteUses = 0;
+
+      try {
+        const guildInvites = await interaction.guild.invites.fetch();
+        for (const inv of guildInvites.values()) {
+          if (inv.inviter?.id === target.id) {
+            activeInviteUses += inv.uses || 0;
+          }
+        }
+      } catch {
+        // Ignore if bot lacks permission to read guild invites
+      }
+
+      const totalInvites = Math.max(trackedJoins, activeInviteUses);
+      return interaction.reply({
+        embeds: [new EmbedBuilder()
+          .setTitle(`📨 Invites — ${target.tag}`)
+          .setColor(0x5865F2)
+          .addFields(
+            { name: 'People Joined', value: `**${totalInvites}**`, inline: true },
+            { name: 'Tracked Joins', value: `**${trackedJoins}**`, inline: true },
+            { name: 'Active Link Uses', value: `**${activeInviteUses}**`, inline: true }
+          )]
+      });
+    }
+
+    // /messages
+    if (cmd === 'messages') {
+      const target = interaction.options.getUser('user') || interaction.user;
+      const count = cfg.messageCounts[target.id] || 0;
+      return interaction.reply({
+        embeds: [new EmbedBuilder()
+          .setTitle(`💬 Messages Written — ${target.tag}`)
+          .setColor(0x57F287)
+          .setDescription(`**${target.tag}** has written **${count}** message(s) in **${interaction.guild.name}**.`)]
+      });
     }
 
     // /members
@@ -1034,6 +1215,94 @@ client.on('interactionCreate', async (interaction) => {
           { name: 'Bots', value: `**${bots}**`, inline: true }
         );
       return interaction.reply({ embeds: [embed] });
+    }
+
+    // /serverstats
+    if (cmd === 'serverstats') {
+      const g = interaction.guild;
+      const textCh = g.channels.cache.filter(c => c.isTextBased() && !c.isThread()).size;
+      const voiceCh = g.channels.cache.filter(c => c.type === ChannelType.GuildVoice).size;
+      return interaction.reply({
+        embeds: [new EmbedBuilder()
+          .setTitle(`📊 ${g.name} Statistics`)
+          .setColor(0x5865F2)
+          .addFields(
+            { name: 'Members', value: `${g.memberCount}`, inline: true },
+            { name: 'Roles', value: `${g.roles.cache.size}`, inline: true },
+            { name: 'Emojis', value: `${g.emojis.cache.size}`, inline: true },
+            { name: 'Text Channels', value: `${textCh}`, inline: true },
+            { name: 'Voice Channels', value: `${voiceCh}`, inline: true },
+            { name: 'Boosts', value: `${g.premiumSubscriptionCount || 0}`, inline: true }
+          )]
+      });
+    }
+
+    // /uptime & /invitebot
+    if (cmd === 'uptime') {
+      const totalSec = Math.floor(client.uptime / 1000);
+      const h = Math.floor(totalSec / 3600);
+      const m = Math.floor((totalSec % 3600) / 60);
+      const s = totalSec % 60;
+      return interaction.reply(`⏱️ Uptime: **${h}h ${m}m ${s}s**`);
+    }
+
+    if (cmd === 'invitebot') {
+      const url = `https://discord.com/api/oauth2/authorize?client_id=${CLIENT_ID}&permissions=8&scope=bot%20applications.commands`;
+      return interaction.reply({ content: `🔗 Invite **Ape Lounge**: ${url}`, ephemeral: true });
+    }
+
+    // /rolecheck & /perms & /whois
+    if (cmd === 'rolecheck') {
+      const u = interaction.options.getUser('user') || interaction.user;
+      const m = await fetchFreshMember(interaction.guild, u.id);
+      if (!m) return interaction.reply({ content: '❌ Member not found.', ephemeral: true });
+      const roles = m.roles.cache.filter(r => r.id !== interaction.guild.id).map(r => r.name);
+      return interaction.reply({
+        embeds: [new EmbedBuilder()
+          .setTitle(`Role Check: ${u.tag}`)
+          .setColor(0x5865F2)
+          .addFields(
+            { name: 'OP Access', value: hasAuthorizedRoleOrPerm(m) ? '✅ Authorized (OP)' : '❌ Standard Member', inline: true },
+            { name: 'Highest Role', value: `${m.roles.highest}`, inline: true },
+            { name: 'Roles', value: roles.length ? roles.join(', ') : 'None' }
+          )]
+      });
+    }
+
+    if (cmd === 'perms') {
+      const p = actorMember?.permissions;
+      const list = [
+        p?.has(PermissionFlagsBits.Administrator) && 'Administrator',
+        p?.has(PermissionFlagsBits.BanMembers) && 'Ban Members',
+        p?.has(PermissionFlagsBits.KickMembers) && 'Kick Members',
+        p?.has(PermissionFlagsBits.ModerateMembers) && 'Timeout / Moderate',
+        p?.has(PermissionFlagsBits.ManageMessages) && 'Manage Messages',
+        p?.has(PermissionFlagsBits.ManageRoles) && 'Manage Roles',
+        p?.has(PermissionFlagsBits.ManageChannels) && 'Manage Channels'
+      ].filter(Boolean);
+      return interaction.reply({
+        content: `🛡️ Your key permissions: **${list.length ? list.join(', ') : 'Standard Member'}** | OP Role/Perm: **${hasAuthorizedRoleOrPerm(actorMember) ? 'Yes' : 'No'}**`,
+        ephemeral: true
+      });
+    }
+
+    if (cmd === 'whois') {
+      const u = interaction.options.getUser('user') || interaction.user;
+      const m = await fetchFreshMember(interaction.guild, u.id);
+      return interaction.reply({
+        embeds: [new EmbedBuilder()
+          .setTitle(`🪪 ${u.tag}`)
+          .setThumbnail(u.displayAvatarURL())
+          .setColor(m?.displayColor || 0x5865F2)
+          .addFields(
+            { name: 'ID', value: u.id, inline: true },
+            { name: 'Messages Written', value: `${cfg.messageCounts[u.id] || 0}`, inline: true },
+            { name: 'Tracked Invites', value: `${cfg.inviteCounts[u.id] || 0}`, inline: true },
+            { name: 'Warnings', value: `${(cfg.warns[u.id] || []).length}`, inline: true },
+            { name: 'Account Created', value: `<t:${Math.floor(u.createdTimestamp / 1000)}:R>`, inline: true },
+            { name: 'Joined Server', value: m ? `<t:${Math.floor(m.joinedTimestamp / 1000)}:R>` : 'N/A', inline: true }
+          )]
+      });
     }
 
     // /dashboard
@@ -1127,11 +1396,11 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply({ content: '📋 Choose an application below:', components: [new ActionRowBuilder().addComponents(menu)], ephemeral: true });
     }
 
-    // Moderation & OP commands
+    // OP Moderation & Punishment commands
     if (cmd === 'ban') {
       const user = interaction.options.getUser('user');
       const reason = interaction.options.getString('reason') || 'No reason provided';
-      const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+      const member = await fetchFreshMember(interaction.guild, user.id);
       if (!member || !member.bannable) return interaction.reply({ content: '❌ Cannot ban this user.', ephemeral: true });
       await member.ban({ reason });
       return interaction.reply(`🔨 **${user.tag}** has been banned. Reason: *${reason}*`);
@@ -1140,7 +1409,7 @@ client.on('interactionCreate', async (interaction) => {
     if (cmd === 'softban') {
       const user = interaction.options.getUser('user');
       const reason = interaction.options.getString('reason') || 'Softban cleanup';
-      const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+      const member = await fetchFreshMember(interaction.guild, user.id);
       if (!member || !member.bannable) return interaction.reply({ content: '❌ Cannot softban this user.', ephemeral: true });
       await member.ban({ deleteMessageSeconds: 604800, reason });
       await interaction.guild.members.unban(user.id, 'Softban complete').catch(() => {});
@@ -1151,7 +1420,7 @@ client.on('interactionCreate', async (interaction) => {
       const user = interaction.options.getUser('user');
       const minutes = Math.max(1, interaction.options.getInteger('minutes'));
       const reason = interaction.options.getString('reason') || 'Temporary ban';
-      const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+      const member = await fetchFreshMember(interaction.guild, user.id);
       if (!member || !member.bannable) return interaction.reply({ content: '❌ Cannot tempban this user.', ephemeral: true });
       await member.ban({ reason });
       setTimeout(() => interaction.guild.members.unban(user.id, 'Tempban expired').catch(() => {}), minutes * 60 * 1000);
@@ -1167,7 +1436,7 @@ client.on('interactionCreate', async (interaction) => {
     if (cmd === 'kick') {
       const user = interaction.options.getUser('user');
       const reason = interaction.options.getString('reason') || 'No reason provided';
-      const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+      const member = await fetchFreshMember(interaction.guild, user.id);
       if (!member || !member.kickable) return interaction.reply({ content: '❌ Cannot kick this user.', ephemeral: true });
       await member.kick(reason);
       return interaction.reply(`👢 **${user.tag}** has been kicked. Reason: *${reason}*`);
@@ -1177,7 +1446,7 @@ client.on('interactionCreate', async (interaction) => {
       const user = interaction.options.getUser('user');
       const minutes = interaction.options.getInteger('minutes');
       const reason = interaction.options.getString('reason') || 'No reason provided';
-      const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+      const member = await fetchFreshMember(interaction.guild, user.id);
       if (!member || !member.moderatable) return interaction.reply({ content: '❌ Cannot timeout this user.', ephemeral: true });
       await member.timeout(minutes * 60 * 1000, reason);
       return interaction.reply(`🔇 **${user.tag}** has been timed out for **${minutes} minutes**. Reason: *${reason}*`);
@@ -1185,7 +1454,7 @@ client.on('interactionCreate', async (interaction) => {
 
     if (cmd === 'untimeout') {
       const user = interaction.options.getUser('user');
-      const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+      const member = await fetchFreshMember(interaction.guild, user.id);
       if (!member || !member.moderatable) return interaction.reply({ content: '❌ Cannot modify this user.', ephemeral: true });
       await member.timeout(null);
       return interaction.reply(`🔊 Timeout removed for **${user.tag}**.`);
@@ -1221,10 +1490,29 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply({ content: `🗑️ Deleted **${deleted ? deleted.size : 0}** messages.`, ephemeral: true });
     }
 
+    if (cmd === 'purgeuser') {
+      const user = interaction.options.getUser('user');
+      const limit = Math.min(100, Math.max(1, interaction.options.getInteger('limit') || 50));
+      const msgs = await interaction.channel.messages.fetch({ limit }).catch(() => null);
+      const userMsgs = msgs ? msgs.filter(m => m.author.id === user.id) : null;
+      const deleted = userMsgs ? await interaction.channel.bulkDelete(userMsgs, true).catch(() => null) : null;
+      return interaction.reply({ content: `🧹 Deleted **${deleted ? deleted.size : 0}** messages from **${user.tag}**.`, ephemeral: true });
+    }
+
     if (cmd === 'slowmode') {
       const seconds = Math.max(0, Math.min(21600, interaction.options.getInteger('seconds')));
       await interaction.channel.setRateLimitPerUser(seconds);
       return interaction.reply(`⏱️ Channel slowmode set to **${seconds} seconds**.`);
+    }
+
+    if (cmd === 'slowinfo') {
+      const locked = !interaction.channel.permissionsFor(interaction.guild.roles.everyone)?.has(PermissionFlagsBits.SendMessages);
+      return interaction.reply(`ℹ️ Slowmode: **${interaction.channel.rateLimitPerUser || 0}s** | Locked for @everyone: **${locked ? 'Yes 🔒' : 'No 🔓'}**`);
+    }
+
+    if (cmd === 'afklist') {
+      const entries = Array.from(afkUsers.entries()).map(([uid, r]) => `<@${uid}> — *${r}*`);
+      return interaction.reply({ content: entries.length ? `💤 **AFK Users:**\n${entries.join('\n')}` : '✅ Nobody is currently AFK.', ephemeral: true });
     }
 
     if (cmd === 'lock' || cmd === 'unlock') {
@@ -1236,7 +1524,7 @@ client.on('interactionCreate', async (interaction) => {
     if (cmd === 'nick') {
       const user = interaction.options.getUser('user');
       const nick = interaction.options.getString('nickname') || null;
-      const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+      const member = await fetchFreshMember(interaction.guild, user.id);
       if (!member || !member.manageable) return interaction.reply({ content: '❌ Cannot change nickname.', ephemeral: true });
       await member.setNickname(nick);
       return interaction.reply(`✏️ Updated nickname for **${user.tag}** to **${nick || 'default'}**.`);
@@ -1246,7 +1534,7 @@ client.on('interactionCreate', async (interaction) => {
       const action = interaction.options.getString('action');
       const user = interaction.options.getUser('user');
       const role = interaction.options.getRole('role');
-      const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+      const member = await fetchFreshMember(interaction.guild, user.id);
       if (!member) return interaction.reply({ content: '❌ Member not found.', ephemeral: true });
       if (action === 'add') {
         await member.roles.add(role);
@@ -1260,7 +1548,7 @@ client.on('interactionCreate', async (interaction) => {
     if (cmd === 'vcmove') {
       const user = interaction.options.getUser('user');
       const channel = interaction.options.getChannel('channel');
-      const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+      const member = await fetchFreshMember(interaction.guild, user.id);
       if (!member || !member.voice.channel) return interaction.reply({ content: '❌ User is not in a voice channel.', ephemeral: true });
       await member.voice.setChannel(channel);
       return interaction.reply(`🔊 Moved **${user.tag}** to ${channel}.`);
@@ -1268,10 +1556,17 @@ client.on('interactionCreate', async (interaction) => {
 
     if (cmd === 'vckick') {
       const user = interaction.options.getUser('user');
-      const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+      const member = await fetchFreshMember(interaction.guild, user.id);
       if (!member || !member.voice.channel) return interaction.reply({ content: '❌ User is not in a voice channel.', ephemeral: true });
       await member.voice.disconnect();
       return interaction.reply(`🔇 Disconnected **${user.tag}** from voice.`);
+    }
+
+    if (cmd === 'dm') {
+      const user = interaction.options.getUser('user');
+      const text = interaction.options.getString('message');
+      const sent = await user.send(`📩 Message from **${interaction.guild.name}**:\n${text}`).catch(() => null);
+      return interaction.reply({ content: sent ? `✅ Sent DM to **${user.tag}**.` : `❌ Could not DM **${user.tag}**.`, ephemeral: true });
     }
 
     // Info & Server commands
@@ -1280,11 +1575,11 @@ client.on('interactionCreate', async (interaction) => {
         embeds: [new EmbedBuilder()
           .setTitle('🤖 Ape Lounge Command Hub')
           .setColor(0x5865F2)
-          .setDescription(`Total commands available: **${allCommandNames.length}**\nUse \`/members\` for member count or \`/dashboard\` for the Web App.`)
+          .setDescription(`Total commands available: **${allCommandNames.length}**`)
           .addFields(
-            { name: '⚙️ Systems & OP Staff', value: '`/dashboard`, `/reaction-roles`, `/edit-reaction-roles`, `/apply`, `/members`, `/ban`, `/softban`, `/tempban`, `/unban`, `/kick`, `/timeout`, `/untimeout`, `/warn`, `/warnings`, `/clearwarns`, `/purge`, `/slowmode`, `/lock`, `/unlock`, `/nick`, `/role`, `/vcmove`, `/vckick`, `/announce`, `/say`, `/threadcreate`' },
-            { name: '🧰 Useful Tools', value: '`/help`, `/ping`, `/serverinfo`, `/botinfo`, `/userinfo`, `/avatar`, `/banner`, `/roleinfo`, `/channelinfo`, `/boostinfo`, `/emojis`, `/roleslist`, `/poll`, `/remind`, `/math`, `/snipe`, `/calc`, `/tempconvert`, `/unitconvert`, `/unix`, `/uuid`, `/password`, `/hash`, `/base64`, `/color`, `/wordcount`, `/reverse`, `/uppercase`, `/lowercase`, `/embed`, `/note`, `/todo`, `/pick`, `/teams`, `/countdown`, `/afk`, `/qr`, `/shorten`, `/jsonfmt`, `/pinghost`, `/inviteinfo`' },
-            { name: '🎭 Fun & Talk', value: '`/talk`, `/8ball`, `/coinflip`, `/roll`, `/rps`, `/joke`, `/fact`, `/quote`, `/roast`, `/compliment`, `/rate`, `/ship`, `/trivia`, `/riddle`, `/emojify`, `/clap`, `/mock`, `/choose`, `/fortune`, `/slots`' }
+            { name: '📈 Activity & Server', value: '`/invites`, `/messages`, `/members`, `/serverstats`, `/uptime`, `/invitebot`, `/rolecheck`, `/perms`, `/whois`, `/serverinfo`, `/botinfo`, `/userinfo`, `/avatar`, `/banner`, `/roleinfo`, `/channelinfo`, `/boostinfo`, `/emojis`, `/roleslist`, `/slowinfo`, `/afklist`' },
+            { name: '🛡️ OP & Systems', value: '`/dashboard`, `/reaction-roles`, `/edit-reaction-roles`, `/apply`, `/ban`, `/softban`, `/tempban`, `/unban`, `/kick`, `/timeout`, `/untimeout`, `/warn`, `/warnings`, `/clearwarns`, `/purge`, `/purgeuser`, `/slowmode`, `/lock`, `/unlock`, `/nick`, `/role`, `/vcmove`, `/vckick`, `/dm`, `/announce`, `/say`, `/threadcreate`' },
+            { name: '🧰 Tools & Fun', value: '`/poll`, `/remind`, `/timer`, `/math`, `/snipe`, `/calc`, `/tempconvert`, `/unitconvert`, `/unix`, `/uuid`, `/password`, `/hash`, `/base64`, `/color`, `/wordcount`, `/reverse`, `/uppercase`, `/lowercase`, `/embed`, `/note`, `/todo`, `/pick`, `/teams`, `/countdown`, `/afk`, `/qr`, `/shorten`, `/jsonfmt`, `/pinghost`, `/inviteinfo`, `/talk`, `/8ball`, `/coinflip`, `/roll`, `/rps`, `/joke`, `/fact`, `/quote`, `/roast`, `/compliment`, `/rate`, `/ship`, `/trivia`, `/riddle`, `/emojify`, `/clap`, `/mock`, `/choose`, `/fortune`, `/slots`' }
           )]
       });
     }
@@ -1324,7 +1619,7 @@ client.on('interactionCreate', async (interaction) => {
 
     if (cmd === 'userinfo') {
       const user = interaction.options.getUser('user') || interaction.user;
-      const member = await interaction.guild.members.fetch(user.id).catch(() => null);
+      const member = await fetchFreshMember(interaction.guild, user.id);
       return interaction.reply({
         embeds: [new EmbedBuilder()
           .setTitle(user.tag)
@@ -1421,6 +1716,13 @@ client.on('interactionCreate', async (interaction) => {
       const note = interaction.options.getString('note');
       setTimeout(() => interaction.channel.send(`⏰ ${interaction.user}, reminder: **${note}**`).catch(() => {}), mins * 60 * 1000);
       return interaction.reply(`⏰ I will remind you in **${mins} minute(s)**: *${note}*`);
+    }
+
+    if (cmd === 'timer') {
+      const secs = Math.min(300, Math.max(1, interaction.options.getInteger('seconds')));
+      const label = interaction.options.getString('label') || 'Timer';
+      setTimeout(() => interaction.channel.send(`⏲️ ${interaction.user}, **${label}** (${secs}s) finished!`).catch(() => {}), secs * 1000);
+      return interaction.reply(`⏲️ Timer **${label}** set for **${secs} second(s)**.`);
     }
 
     if (cmd === 'math') {
@@ -1728,13 +2030,13 @@ client.on('interactionCreate', async (interaction) => {
     }
   }
 
-  // Buttons for Application Review (Authorized roles only)
+  // Buttons for Application Review (OP roles/perms only)
   if (interaction.isButton()) {
     const id = interaction.customId;
     if (id.startsWith('app_accept_') || id.startsWith('app_reject_')) {
-      if (!hasAuthorizedRole(interaction.member)) {
+      if (!hasAuthorizedRoleOrPerm(actorMember)) {
         return interaction.reply({
-          content: '🚫 Only **Co Owner, Owner, Staff, Control, or Kurixxa\'s Helper** can accept or reject applications.',
+          content: '🚫 Only **Co Owner, Owner, Staff, Control, Kurixxa\'s Helper**, or OP permission holders can review applications.',
           ephemeral: true
         });
       }
@@ -1876,7 +2178,7 @@ async function handleReaction(reaction, user, add) {
     const roleId = panel.roles[normKey] || panel.roles[rawKey] || panel.roles[normalizeEmoji(reaction.emoji.name)];
     if (!roleId) return;
 
-    const member = await reaction.message.guild.members.fetch(user.id);
+    const member = await fetchFreshMember(reaction.message.guild, user.id);
     if (!member) return;
 
     if (add) await member.roles.add(roleId);
