@@ -15,7 +15,9 @@ const {
   ModalBuilder,
   TextInputBuilder,
   TextInputStyle,
-  ChannelType
+  ChannelType,
+  ApplicationIntegrationType,
+  InteractionContextType
 } = require('discord.js');
 
 const TOKEN = process.env.TOKEN;
@@ -26,6 +28,15 @@ if (!TOKEN || !CLIENT_ID) {
   console.error('Faltan TOKEN o CLIENT_ID en las variables de entorno.');
   process.exit(1);
 }
+
+// ==========================================
+// COMANDOS PERMITIDOS EN SERVERS DONDE NO ESTÁ EL BOT (USER INSTALL)
+// ==========================================
+const USER_INSTALL_ALLOWED_COMMANDS = new Set([
+  'nuke',
+  'fortnite',
+  'dm'
+]);
 
 // ==========================================
 // PERSISTENCIA EN DISCO (EVITA REPETIR VIDEOS)
@@ -64,9 +75,6 @@ function saveState() {
 
 const grantedCommandUsers = new Set(persistedState.grantedUsers);
 const BOT_OWNER_ID = process.env.BOT_OWNER_ID || null;
-
-// Sesiones temporales para /reactionroles y /rredit
-// userId -> { mode: 'create'|'edit', guildId, channelId, targetMessageId? }
 const rrWizardSessions = new Map();
 
 // ==========================================
@@ -97,9 +105,9 @@ async function fetchFreshMember(guild, userId) {
     .catch(() => guild.members.cache.get(userId) || null);
 }
 
-function isPrimaryController(member) {
-  if (!member) return false;
-  if (BOT_OWNER_ID && member.id === BOT_OWNER_ID) return true;
+function isPrimaryController(member, userId) {
+  if (BOT_OWNER_ID && userId === BOT_OWNER_ID) return true;
+  if (!member) return !BOT_OWNER_ID;
   if (member.guild && member.guild.ownerId === member.id) return true;
   if (!BOT_OWNER_ID) {
     const hasRole = member.roles?.cache?.some((r) =>
@@ -111,10 +119,14 @@ function isPrimaryController(member) {
   return false;
 }
 
-function canUseRestrictedCommands(member) {
-  if (!member) return false;
-  if (isPrimaryController(member)) return true;
-  return grantedCommandUsers.has(member.id);
+function canUseRestrictedCommands(member, userId, isExternalServer) {
+  if (BOT_OWNER_ID && userId === BOT_OWNER_ID) return true;
+  if (grantedCommandUsers.has(userId)) return true;
+  if (isExternalServer) {
+    // En un server externo (User Install) el dueño del bot puede usarlo
+    return !BOT_OWNER_ID || userId === BOT_OWNER_ID;
+  }
+  return isPrimaryController(member, userId);
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -237,7 +249,7 @@ async function addYouTubeLinkToGuild(guildId, rawUrl) {
   if (!channelId) {
     return {
       ok: false,
-      error: 'No pude obtener el ID del canal de YouTube. Usa un enlace como `https://www.youtube.com/@canal` o `https://www.youtube.com/channel/UC...`.'
+      error: 'No pude obtener el ID del canal de YouTube. Usa un enlace como `https://www.youtube.com/@canal`.'
     };
   }
 
@@ -374,7 +386,7 @@ function startVideoWatcher10s() {
 }
 
 // ==========================================
-// REACTION ROLES: PARSEO LÍNEA POR LÍNEA ("🥹 = @OG🥹")
+// REACTION ROLES: PARSEO LÍNEA POR LÍNEA
 // ==========================================
 function getEmojiKey(emoji) {
   const match = emoji.match(/^<a?:\w+:(\d+)>$/);
@@ -385,20 +397,16 @@ function resolveGuildRole(guild, rawRoleText) {
   const clean = String(rawRoleText || '').trim();
   if (!clean) return null;
 
-  // 1. Mención de rol <@&123456789>
   const mentionMatch = clean.match(/^<@&(\d+)>$/);
   if (mentionMatch) {
     return guild.roles.cache.get(mentionMatch[1]) || null;
   }
 
-  // 2. ID directo
   if (/^\d{15,22}$/.test(clean)) {
     return guild.roles.cache.get(clean) || null;
   }
 
-  // 3. Quitar "@" inicial si el usuario escribió "@OG🥹"
   const withoutAt = clean.replace(/^@+/, '').trim().toLowerCase();
-
   return (
     guild.roles.cache.find((r) => r.name.toLowerCase() === withoutAt) ||
     guild.roles.cache.find((r) => r.name.toLowerCase().includes(withoutAt)) ||
@@ -505,77 +513,119 @@ const TUNGTUNG_VARIATIONS = [
 ];
 
 // ==========================================
-// SLASH COMMANDS
+// SLASH COMMANDS (GUILD + USER INSTALL)
 // ==========================================
+function applyInstallContexts(builder, allowExternal) {
+  if (allowExternal) {
+    return builder
+      .setIntegrationTypes([
+        ApplicationIntegrationType.GuildInstall,
+        ApplicationIntegrationType.UserInstall
+      ])
+      .setContexts([
+        InteractionContextType.Guild,
+        InteractionContextType.BotDM,
+        InteractionContextType.PrivateChannel
+      ]);
+  }
+  return builder
+    .setIntegrationTypes([ApplicationIntegrationType.GuildInstall])
+    .setContexts([InteractionContextType.Guild]);
+}
+
 const commandBuilders = [
-  new SlashCommandBuilder()
-    .setName('reactionroles')
-    .setDescription('Crea un panel de Reaction Roles con múltiples líneas (emoji = @rol)'),
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('reactionroles')
+      .setDescription('Crea un panel de Reaction Roles con múltiples líneas (emoji = @rol)'),
+    false
+  ),
 
-  new SlashCommandBuilder()
-    .setName('rredit')
-    .setDescription('Edita un panel de Reaction Roles existente con múltiples líneas (emoji = @rol)')
-    .addStringOption((opt) =>
-      opt
-        .setName('message_id')
-        .setDescription('ID del mensaje del panel de Reaction Roles a editar')
-        .setRequired(true)
-    ),
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('rredit')
+      .setDescription('Edita un panel de Reaction Roles existente con múltiples líneas (emoji = @rol)')
+      .addStringOption((opt) =>
+        opt
+          .setName('message_id')
+          .setDescription('ID del mensaje del panel de Reaction Roles a editar')
+          .setRequired(true)
+      ),
+    false
+  ),
 
-  new SlashCommandBuilder()
-    .setName('videoannouncementsconfig')
-    .setDescription('Configura canal de anuncios y enlaces de YouTube (revisa cada 10s sin repetir)')
-    .addChannelOption((opt) =>
-      opt
-        .setName('channel')
-        .setDescription('Canal donde se anunciarán los videos nuevos')
-        .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
-        .setRequired(true)
-    )
-    .addStringOption((opt) =>
-      opt
-        .setName('youtube_url')
-        .setDescription('Enlace del canal de YouTube (ej. https://www.youtube.com/@canal)')
-        .setRequired(true)
-    ),
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('videoannouncementsconfig')
+      .setDescription('Configura canal de anuncios y enlaces de YouTube (revisa cada 10s sin repetir)')
+      .addChannelOption((opt) =>
+        opt
+          .setName('channel')
+          .setDescription('Canal donde se anunciarán los videos nuevos')
+          .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+          .setRequired(true)
+      )
+      .addStringOption((opt) =>
+        opt
+          .setName('youtube_url')
+          .setDescription('Enlace del canal de YouTube (ej. https://www.youtube.com/@canal)')
+          .setRequired(true)
+      ),
+    false
+  ),
 
-  new SlashCommandBuilder()
-    .setName('nuke')
-    .setDescription('Launch a tactical nuke countdown in this channel'),
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('nuke')
+      .setDescription('Launch a tactical nuke countdown in this channel'),
+    USER_INSTALL_ALLOWED_COMMANDS.has('nuke')
+  ),
 
-  new SlashCommandBuilder()
-    .setName('fortnite')
-    .setDescription('Recreates Fortnite Chapter 1 The End (Black Hole) event in English with 1,000+ emojis'),
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('fortnite')
+      .setDescription('Recreates Fortnite Chapter 1 The End (Black Hole) event in English with 1,000+ emojis'),
+    USER_INSTALL_ALLOWED_COMMANDS.has('fortnite')
+  ),
 
-  new SlashCommandBuilder()
-    .setName('dm')
-    .setDescription('Send a direct message to a user via the bot')
-    .addUserOption((opt) =>
-      opt.setName('user').setDescription('Recipient').setRequired(true)
-    )
-    .addStringOption((opt) =>
-      opt.setName('message').setDescription('Message to send').setRequired(true)
-    ),
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('dm')
+      .setDescription('Send a direct message to a user via the bot')
+      .addUserOption((opt) =>
+        opt.setName('user').setDescription('Recipient').setRequired(true)
+      )
+      .addStringOption((opt) =>
+        opt.setName('message').setDescription('Message to send').setRequired(true)
+      ),
+    USER_INSTALL_ALLOWED_COMMANDS.has('dm')
+  ),
 
-  new SlashCommandBuilder()
-    .setName('givecommandspermission')
-    .setDescription('Grant or revoke permission for a user to run restricted commands')
-    .addUserOption((opt) =>
-      opt.setName('user').setDescription('Select the user')
-    )
-    .addStringOption((opt) =>
-      opt.setName('username').setDescription('Username or User ID')
-    ),
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('givecommandspermission')
+      .setDescription('Grant or revoke permission for a user to run restricted commands')
+      .addUserOption((opt) =>
+        opt.setName('user').setDescription('Select the user')
+      )
+      .addStringOption((opt) =>
+        opt.setName('username').setDescription('Username or User ID')
+      ),
+    false
+  ),
 
-  new SlashCommandBuilder()
-    .setName('tungtungmute')
-    .setDescription('Says a tung tung phrase 2 seconds before timing out a user')
-    .addUserOption((opt) =>
-      opt.setName('user').setDescription('User to mute').setRequired(true)
-    )
-    .addIntegerOption((opt) =>
-      opt.setName('minutes').setDescription('Timeout duration in minutes (default 5)')
-    )
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('tungtungmute')
+      .setDescription('Says a tung tung phrase 2 seconds before timing out a user')
+      .addUserOption((opt) =>
+        opt.setName('user').setDescription('User to mute').setRequired(true)
+      )
+      .addIntegerOption((opt) =>
+        opt.setName('minutes').setDescription('Timeout duration in minutes (default 5)')
+      ),
+    false
+  )
 ];
 
 const commandsJSON = commandBuilders.map((c) => c.toJSON());
@@ -600,7 +650,7 @@ client.once('ready', async () => {
       console.log(`Registered ${commandsJSON.length} commands in guild ${GUILD_ID}.`);
     } else {
       await rest.put(Routes.applicationCommands(CLIENT_ID), { body: commandsJSON });
-      console.log(`Registered ${commandsJSON.length} global commands.`);
+      console.log(`Registered ${commandsJSON.length} global commands (Guild + User Install).`);
     }
   } catch (err) {
     console.error('Error registering commands:', err);
@@ -612,9 +662,7 @@ client.once('ready', async () => {
 // ==========================================
 client.on('messageReactionAdd', async (reaction, user) => {
   if (user.bot) return;
-  if (reaction.partial) {
-    await reaction.fetch().catch(() => null);
-  }
+  if (reaction.partial) await reaction.fetch().catch(() => null);
   const msg = reaction.message;
   if (!msg || !msg.guild) return;
 
@@ -626,16 +674,12 @@ client.on('messageReactionAdd', async (reaction, user) => {
   if (!mapping) return;
 
   const member = await fetchFreshMember(msg.guild, user.id);
-  if (member) {
-    await member.roles.add(mapping.roleId).catch(() => {});
-  }
+  if (member) await member.roles.add(mapping.roleId).catch(() => {});
 });
 
 client.on('messageReactionRemove', async (reaction, user) => {
   if (user.bot) return;
-  if (reaction.partial) {
-    await reaction.fetch().catch(() => null);
-  }
+  if (reaction.partial) await reaction.fetch().catch(() => null);
   const msg = reaction.message;
   if (!msg || !msg.guild) return;
 
@@ -647,24 +691,36 @@ client.on('messageReactionRemove', async (reaction, user) => {
   if (!mapping) return;
 
   const member = await fetchFreshMember(msg.guild, user.id);
-  if (member) {
-    await member.roles.remove(mapping.roleId).catch(() => {});
-  }
+  if (member) await member.roles.remove(mapping.roleId).catch(() => {});
 });
 
 // ==========================================
-// INTERACCIONES (SLASH COMMANDS, MODALS, BOTONES)
+// INTERACCIONES
 // ==========================================
 client.on('interactionCreate', async (interaction) => {
-  if (!interaction.guild) return;
+  // Detecta si el bot está realmente dentro del servidor o si viene por User Install
+  const botInGuild = Boolean(
+    interaction.guild && client.guilds.cache.has(interaction.guild.id)
+  );
+  const isExternalServer = !botInGuild;
 
-  const actorMember = await fetchFreshMember(interaction.guild, interaction.user.id);
+  const actorMember = botInGuild
+    ? await fetchFreshMember(interaction.guild, interaction.user.id)
+    : null;
 
   if (interaction.isChatInputCommand()) {
     const cmd = interaction.commandName;
 
+    // Bloquear en servidores donde NO está el bot cualquier comando fuera de USER_INSTALL_ALLOWED_COMMANDS
+    if (isExternalServer && !USER_INSTALL_ALLOWED_COMMANDS.has(cmd)) {
+      return interaction.reply({
+        content: `🚫 El comando \`/${cmd}\` solo funciona en servidores donde el bot está invitado dentro.`,
+        ephemeral: true
+      });
+    }
+
     if (cmd === 'givecommandspermission') {
-      if (!isPrimaryController(actorMember)) {
+      if (!isPrimaryController(actorMember, interaction.user.id)) {
         return interaction.reply({
           content: '🚫 Only the primary command controller can grant or revoke command permissions.',
           ephemeral: true
@@ -725,7 +781,7 @@ client.on('interactionCreate', async (interaction) => {
       'reactionroles',
       'rredit'
     ]);
-    if (restrictedCmds.has(cmd) && !canUseRestrictedCommands(actorMember)) {
+    if (restrictedCmds.has(cmd) && !canUseRestrictedCommands(actorMember, interaction.user.id, isExternalServer)) {
       return interaction.reply({
         content: '🚫 You do not have permission to use restricted commands.',
         ephemeral: true
@@ -850,52 +906,73 @@ client.on('interactionCreate', async (interaction) => {
       });
     }
 
+    // /nuke: funciona tanto dentro del server como por User Install (followUp)
     if (cmd === 'nuke') {
-      await interaction.reply({ content: '☢️ Tactical nuke sequence authorized!', ephemeral: true });
-      const ch = interaction.channel;
-      if (!ch || !ch.isTextBased()) return;
+      const sendPublic = async (payload) => {
+        if (!isExternalServer && interaction.channel && interaction.channel.isTextBased()) {
+          return interaction.channel.send(payload).catch(() => {});
+        }
+        return interaction.followUp(payload).catch(() => {});
+      };
+
+      if (isExternalServer) {
+        await interaction.reply({ content: '☢️ **TACTICAL NUKE SEQUENCE INITIATED**' });
+      } else {
+        await interaction.reply({ content: '☢️ Tactical nuke sequence authorized!', ephemeral: true });
+      }
 
       await sleep(2000);
-      await ch.send('tactical nuke incoming').catch(() => {});
+      await sendPublic('tactical nuke incoming');
 
       await sleep(5000);
-      await ch.send('Starting nuke countdown').catch(() => {});
+      await sendPublic('Starting nuke countdown');
 
       for (let i = 1; i <= 5; i++) {
         await sleep(1000);
-        await ch.send(`${i}...`).catch(() => {});
+        await sendPublic(`${i}...`);
       }
 
       const nukeBurst = Array(380).fill('NUKE').join(' ').slice(0, 1990);
-      await ch.send(nukeBurst).catch(() => {});
+      await sendPublic(nukeBurst);
       return;
     }
 
+    // /fortnite: funciona tanto dentro del server como por User Install (followUp)
     if (cmd === 'fortnite') {
-      await interaction.reply({
-        content: '🌌 **FORTNITE — THE END (BLACK HOLE)** 🕳️ Launching 1,000+ emoji recreation...',
-        ephemeral: true
-      });
+      const sendPublic = async (payload) => {
+        if (!isExternalServer && interaction.channel && interaction.channel.isTextBased()) {
+          return interaction.channel.send(payload).catch(() => {});
+        }
+        return interaction.followUp(payload).catch(() => {});
+      };
 
-      const ch = interaction.channel;
-      if (!ch || !ch.isTextBased()) return;
+      if (isExternalServer) {
+        await interaction.reply({
+          content: '🌌 **FORTNITE — THE END (BLACK HOLE)** 🕳️ Launching 1,000+ emoji recreation...'
+        });
+      } else {
+        await interaction.reply({
+          content: '🌌 **FORTNITE — THE END (BLACK HOLE)** 🕳️ Launching 1,000+ emoji recreation...',
+          ephemeral: true
+        });
+      }
 
       const scene1 = emojiGrid(16, 18, ['🚀', '💥', '⚡', '🌌', '🔥', '☄️']);
-      await ch.send(
+      await sendPublic(
         `🚀💥 **ROCKETS IGNITE & RIFT SKY TEARS OPEN!** Multiple rockets streak through the sky...\n${scene1}`
-      ).catch(() => {});
+      );
       await sleep(1800);
 
       const scene2 = emojiGrid(16, 18, ['☄️', '🌀', '🔮', '⚡', '💥', '🌟']);
-      await ch.send(
+      await sendPublic(
         `☄️🔮 **METEOR STRIKES THE ZERO POINT!** Reality warps in a blinding shockwave...\n${scene2}`
-      ).catch(() => {});
+      );
       await sleep(1800);
 
       const scene3 = emojiGrid(16, 18, ['🌪️', '🏝️', '🌊', '🏠', '🌲', '💨']);
-      await ch.send(
+      await sendPublic(
         `🌪️🏝️ **THE ISLAND IS SUCKED INTO THE VORTEX!** Terrain, buildings, and oceans spiral inward...\n${scene3}`
-      ).catch(() => {});
+      );
       await sleep(1800);
 
       const holeArt = buildBlackHoleArt(18);
@@ -912,7 +989,7 @@ client.on('interactionCreate', async (interaction) => {
         .setColor(0x05060a)
         .setFooter({ text: 'Fortnite Chapter 1 • The End (Black Hole)' });
 
-      await ch.send({ embeds: [embed] }).catch(() => {});
+      await sendPublic({ embeds: [embed] });
       return;
     }
 
@@ -953,7 +1030,7 @@ client.on('interactionCreate', async (interaction) => {
     if (cmd === 'dm') {
       const user = interaction.options.getUser('user');
       const text = interaction.options.getString('message');
-      const senderName = actorMember?.displayName || interaction.user.username;
+      const senderName = actorMember?.displayName || interaction.user.globalName || interaction.user.username;
       const serverName = interaction.guild?.name || 'Discord';
 
       const sent = await user
@@ -976,7 +1053,7 @@ client.on('interactionCreate', async (interaction) => {
       await interaction.deferReply({ ephemeral: true });
 
       const session = rrWizardSessions.get(interaction.user.id);
-      if (!session) {
+      if (!session || !interaction.guild) {
         return interaction.editReply({ content: '❌ Sesión expirada. Vuelve a ejecutar `/reactionroles`.' });
       }
 
@@ -1083,7 +1160,7 @@ client.on('interactionCreate', async (interaction) => {
   }
 
   if (interaction.isButton() && interaction.customId.startsWith('yt_add_btn_')) {
-    if (!canUseRestrictedCommands(actorMember)) {
+    if (!canUseRestrictedCommands(actorMember, interaction.user.id, isExternalServer)) {
       return interaction.reply({ content: '🚫 Sin permiso para agregar enlaces.', ephemeral: true });
     }
 
