@@ -1,4 +1,5 @@
 const fs = require('fs');
+const path = require('path');
 const crypto = require('crypto');
 const express = require('express');
 const {
@@ -20,6 +21,13 @@ const {
   ChannelType,
   ActivityType
 } = require('discord.js');
+const {
+  joinVoiceChannel,
+  createAudioPlayer,
+  createAudioResource,
+  AudioPlayerStatus,
+  NoSubscriberBehavior
+} = require('@discordjs/voice');
 
 const TOKEN = process.env.TOKEN;
 const CLIENT_ID = process.env.CLIENT_ID;
@@ -112,6 +120,69 @@ async function drainRoleQueue() {
   }
 
   processingQueue = false;
+}
+
+// ==========================================
+// VOICE SOUND PLAYER HELPER
+// ==========================================
+function resolveSoundFile(soundName) {
+  const candidates = [
+    path.join(__dirname, 'sfx', `${soundName}.mp3`),
+    path.join(__dirname, 'sfx', `${soundName}.ogg`),
+    path.join(__dirname, 'sfx', `${soundName}.wav`),
+    path.join(__dirname, 'sfx', 'nuke.mp3')
+  ];
+  return candidates.find(p => fs.existsSync(p)) || null;
+}
+
+async function playVcSound(vc, guild, soundName = 'nuke') {
+  const audioPath = resolveSoundFile(soundName);
+  if (!audioPath) {
+    return { ok: false, error: `No se encontró audio en ./sfx/${soundName}.mp3 ni ./sfx/nuke.mp3.` };
+  }
+
+  const connection = joinVoiceChannel({
+    channelId: vc.id,
+    guildId: guild.id,
+    adapterCreator: guild.voiceAdapterCreator
+  });
+
+  const player = createAudioPlayer({
+    behaviors: { noSubscriber: NoSubscriberBehavior.Play }
+  });
+
+  const resource = createAudioResource(audioPath);
+  connection.subscribe(player);
+  player.play(resource);
+
+  await new Promise((resolve) => {
+    const onIdle = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = () => {
+      cleanup();
+      resolve();
+    };
+    const cleanup = () => {
+      player.off(AudioPlayerStatus.Idle, onIdle);
+      player.off('error', onError);
+    };
+    player.once(AudioPlayerStatus.Idle, onIdle);
+    player.once('error', onError);
+    setTimeout(() => {
+      cleanup();
+      resolve();
+    }, 20000);
+  });
+
+  setTimeout(() => {
+    if (connection.state.status !== 'destroyed') {
+      connection.destroy();
+    }
+  }, 1200);
+
+  return { ok: true };
 }
 
 // ==========================================
@@ -563,10 +634,38 @@ function xpForNextLevel(level) {
 }
 
 // ==========================================
-// SLASH COMMANDS
+// SLASH COMMANDS (+20 VC TROLL COMMANDS + /nuke)
 // ==========================================
+const VC_TROLL_SPECS = [
+  { name: 'siren', desc: 'Toca una sirena en el VC', msg: '🚨 **¡SIRENA ACTIVADA EN EL VC!**' },
+  { name: 'jumpscare', desc: 'Asusta a los del VC con sonido', msg: '👻 **¡BOO!**' },
+  { name: 'airhorn', desc: 'Toca una bocina de aire en el VC', msg: '📣 **¡AIRHORN!**' },
+  { name: 'bruh', desc: 'Toca sonido bruh en el VC', msg: '😐 **BRUH.**' },
+  { name: 'vineboom', desc: 'Toca vine boom en el VC', msg: '🪨 **BOOM.**' },
+  { name: 'bonk', desc: 'Da un bonk sonoro en el VC', msg: '🏏 **¡BONK!**' },
+  { name: 'sus', desc: 'Toca sonido sus en el VC', msg: '👀 **SUS...**' },
+  { name: 'metalpipe', desc: 'Toca caída de tubo metálico en el VC', msg: '🔩 **¡CLANG!**' },
+  { name: 'windowsxp', desc: 'Toca sonido de error/apagado de Windows en VC', msg: '🪟 **Windows encontró un problema.**' },
+  { name: 'dialup', desc: 'Toca sonido de módem dial-up en VC', msg: '📠 **Conectando a internet...**' },
+  { name: 'alarm', desc: 'Activa alarma en el VC', msg: '⏰ **¡ALARMA!**' },
+  { name: 'dramatic', desc: 'Golpe dramático en el VC', msg: '🎭 **¡QUÉ DRAMA!**' },
+  { name: 'fart', desc: 'Sonido de broma en el VC', msg: '💨 **Ups...**' },
+  { name: 'crickets', desc: 'Sonido de grillos incómodos en el VC', msg: '🦗 **...**' },
+  { name: 'sadviolin', desc: 'Violín triste en el VC', msg: '🎻 **Qué triste...**' },
+  { name: 'tada', desc: 'Sonido ta-da en el VC', msg: '🎉 **¡Ta-da!**' },
+  { name: 'oof', desc: 'Sonido oof en el VC', msg: '💥 **OOF.**' },
+  { name: 'animewow', desc: 'Sonido anime wow en el VC', msg: '✨ **¡WOOOW!**' },
+  { name: 'rickroll', desc: 'Troleo clásico en el VC', msg: '🎶 **¡Te trolearon!**' },
+  { name: 'vcspam', desc: 'Manda una broma en el chat del VC tras sonar', msg: '🤡 **Troleo en VC completado.**' }
+];
+
 const commandBuilders = [
   new SlashCommandBuilder().setName('dashboard').setDescription('Open the Ape Lounge Web Dashboard (OP only)'),
+
+  new SlashCommandBuilder().setName('nuke').setDescription('Reproduce audio nuclear en VC y envía 50 NUKE en un solo mensaje'),
+  ...VC_TROLL_SPECS.map(spec =>
+    new SlashCommandBuilder().setName(spec.name).setDescription(spec.desc)
+  ),
 
   new SlashCommandBuilder().setName('creator').setDescription('Show linked YouTube and TikTok accounts'),
   new SlashCommandBuilder()
@@ -1093,6 +1192,8 @@ const commandBuilders = [
 const allCommandNames = commandBuilders.map(c => c.name);
 const commandsJSON = commandBuilders.map(c => c.toJSON());
 
+const vcTrollMap = new Map(VC_TROLL_SPECS.map(s => [s.name, s.msg]));
+
 const OP_STAFF_COMMANDS = new Set([
   'dashboard', 'video-alert', 'reaction-roles', 'edit-reaction-roles', 'ticket-panel', 'ticket-add',
   'setxp', 'resetxp', 'addinvites', 'resetinvites',
@@ -1141,7 +1242,7 @@ async function snapshotGuildInvites(guild) {
 client.on('inviteCreate', (invite) => {
   if (!invite.guild) return;
   const map = inviteCacheByGuild.get(invite.guild.id) || new Map();
-  map.set(invite.code, { uses: invite.uses || 0, inviterId: invite.inviter?.id || null });
+  map.set(invite.code, { uses: invite.uses || 0, inviterId: inv.inviter?.id || null });
   inviteCacheByGuild.set(invite.guild.id, map);
 });
 
@@ -2395,6 +2496,53 @@ client.on('interactionCreate', async (interaction) => {
       });
     }
 
+    if (cmd === 'nuke') {
+      const vc = actorMember?.voice?.channel;
+      if (!vc) {
+        return interaction.reply({
+          content: '❌ Tienes que estar conectado a un canal de voz (`VC`) para usar `/nuke`.',
+          ephemeral: true
+        });
+      }
+
+      await interaction.reply({
+        content: `☢️ **TACTICAL NUKE INCOMING** en ${vc}...`,
+        ephemeral: true
+      });
+
+      const played = await playVcSound(vc, interaction.guild, 'nuke');
+      if (!played.ok) {
+        return interaction.followUp({ content: `❌ ${played.error}`, ephemeral: true });
+      }
+
+      const nukeSingleMessage = Array(50).fill('NUKE').join('\n');
+      await vc.send(nukeSingleMessage).catch(() => {});
+      return;
+    }
+
+    if (vcTrollMap.has(cmd)) {
+      const vc = actorMember?.voice?.channel;
+      if (!vc) {
+        return interaction.reply({
+          content: `❌ Tienes que estar conectado a un canal de voz (\`VC\`) para usar \`/${cmd}\`.`,
+          ephemeral: true
+        });
+      }
+
+      await interaction.reply({
+        content: `🔊 Reproduciendo \`/${cmd}\` en ${vc}...`,
+        ephemeral: true
+      });
+
+      const played = await playVcSound(vc, interaction.guild, cmd);
+      if (!played.ok) {
+        return interaction.followUp({ content: `❌ ${played.error}`, ephemeral: true });
+      }
+
+      await vc.send(vcTrollMap.get(cmd)).catch(() => {});
+      return;
+    }
+
     if (cmd === 'creator') {
       const list = cfg.creatorAlerts?.channels || [];
       const ch = cfg.creatorAlerts?.channelId ? `<#${cfg.creatorAlerts.channelId}>` : 'Not selected';
@@ -2979,12 +3127,12 @@ client.on('interactionCreate', async (interaction) => {
         embeds: [new EmbedBuilder()
           .setTitle('🦍 Ape Lounge All-in-One Hub')
           .setColor(0x2dd4bf)
-          .setDescription(`**${allCommandNames.length}** commands combining **Arcane, Tickety, Appy, Carl-bot, Sapphire, Creator Alerts & Invite Tracker**.`)
+          .setDescription(`**${allCommandNames.length}** commands combining **Arcane, Tickety, Appy, Carl-bot, Sapphire, Creator Alerts, Invite Tracker & VC Trolls**.`)
           .addFields(
+            { name: '🔊 VC Trolls (/nuke + 20)', value: '`/nuke`, `/siren`, `/jumpscare`, `/airhorn`, `/bruh`, `/vineboom`, `/bonk`, `/sus`, `/metalpipe`, `/windowsxp`, `/dialup`, `/alarm`, `/dramatic`, `/fart`, `/crickets`, `/sadviolin`, `/tada`, `/oof`, `/animewow`, `/rickroll`, `/vcspam`' },
             { name: '🎬 Creator Alerts & Arcane', value: '`/creator`, `/video-alert`, `/rank`, `/leaderboard`, `/setxp`, `/resetxp`, `/invites`, `/inviteleaderboard`, `/addinvites`, `/resetinvites`, `/messages`, `/msgleaderboard`' },
             { name: '🎫 Tickety, Appy & Carl-bot', value: '`/dashboard`, `/ticket-panel`, `/ticket-close`, `/ticket-add`, `/apply`, `/reaction-roles`, `/edit-reaction-roles`, `/tag`, `/tags`' },
-            { name: '🛡️ OP Moderation', value: '`/ban`, `/checkban`, `/softban`, `/tempban`, `/unban`, `/kick`, `/timeout`, `/untimeout`, `/warn`, `/warnings`, `/clearwarns`, `/purge`, `/purgeuser`, `/slowmode`, `/lock`, `/unlock`, `/nick`, `/role`, `/vcmove`, `/vckick`, `/dm`, `/announce`, `/say`, `/threadcreate`' },
-            { name: '🧰 Sapphire & Utilities', value: '`/members`, `/serverstats`, `/whois`, `/rolecheck`, `/perms`, `/poll`, `/remind`, `/timer`, `/stopwatch`, `/math`, `/snipe`, `/calc`, `/percentchange`, `/splitbill`, `/age`, `/roman`, `/binary`, `/hexencode`, `/rot13`, `/slug`, `/extracturls`, `/randomnum`, `/dicepool`, `/coinflipmany`, `/tz`, `/tempconvert`, `/unitconvert`, `/unix`, `/uuid`, `/password`, `/hash`, `/base64`, `/color`, `/wordcount`, `/embed`, `/note`, `/todo`, `/qr`, `/jsonfmt`, `/pinghost`, `/inviteinfo`' }
+            { name: '🛡️ OP Moderation & Utilities', value: '`/ban`, `/kick`, `/timeout`, `/warn`, `/purge`, `/slowmode`, `/lock`, `/unlock`, `/members`, `/serverstats`, `/whois`, `/poll`, `/remind`, `/math`, `/snipe`, `/note`, `/todo`, `/qr`' }
           )]
       });
     }
@@ -3814,3 +3962,4 @@ client.on('messageReactionAdd', (r, u) => handleReaction(r, u, true));
 client.on('messageReactionRemove', (r, u) => handleReaction(r, u, false));
 
 client.login(TOKEN);
+ 
