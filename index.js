@@ -22,7 +22,7 @@ const {
 
 const TOKEN = process.env.TOKEN;
 const CLIENT_ID = process.env.CLIENT_ID;
-const GUILD_ID = process.env.GUILD_ID; // Opcional: registra al instante en ese servidor
+const GUILD_ID = process.env.GUILD_ID; // Déjalo vacío para registro global (User Install + Guild Install)
 
 if (!TOKEN || !CLIENT_ID) {
   console.error('Faltan TOKEN o CLIENT_ID en las variables de entorno.');
@@ -30,23 +30,33 @@ if (!TOKEN || !CLIENT_ID) {
 }
 
 // ==========================================
-// COMANDOS PERMITIDOS EN SERVERS DONDE NO ESTÁ EL BOT (USER INSTALL)
+// COMANDOS HABILITADOS PARA USER INSTALL (SERVIDORES DONDE NO ESTÁ EL BOT)
 // ==========================================
 const USER_INSTALL_ALLOWED_COMMANDS = new Set([
+  'a',
   'nuke',
   'fortnite',
   'dm'
 ]);
 
 // ==========================================
-// PERSISTENCIA EN DISCO (EVITA REPETIR VIDEOS)
+// PERSISTENCIA EN DISCO (bot_data.json)
 // ==========================================
 const DATA_FILE = path.join(__dirname, 'bot_data.json');
+
+function createDefaultState() {
+  return {
+    grantedUsers: [],
+    videoConfigs: {},
+    reactionPanels: {}
+  };
+}
 
 function loadState() {
   try {
     if (fs.existsSync(DATA_FILE)) {
-      const raw = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+      const rawText = fs.readFileSync(DATA_FILE, 'utf8');
+      const raw = JSON.parse(rawText);
       return {
         grantedUsers: Array.isArray(raw.grantedUsers) ? raw.grantedUsers : [],
         videoConfigs: raw.videoConfigs && typeof raw.videoConfigs === 'object' ? raw.videoConfigs : {},
@@ -56,18 +66,15 @@ function loadState() {
   } catch (err) {
     console.error('Error cargando bot_data.json:', err);
   }
-  return {
-    grantedUsers: [],
-    videoConfigs: {},
-    reactionPanels: {}
-  };
+  return createDefaultState();
 }
 
 const persistedState = loadState();
 
 function saveState() {
   try {
-    fs.writeFileSync(DATA_FILE, JSON.stringify(persistedState, null, 2), 'utf8');
+    const serialized = JSON.stringify(persistedState, null, 2);
+    fs.writeFileSync(DATA_FILE, serialized, 'utf8');
   } catch (err) {
     console.error('Error guardando bot_data.json:', err);
   }
@@ -75,10 +82,13 @@ function saveState() {
 
 const grantedCommandUsers = new Set(persistedState.grantedUsers);
 const BOT_OWNER_ID = process.env.BOT_OWNER_ID || null;
+
+// Sesiones temporales para el asistente de /reactionroles y /rredit
+// userId -> { mode: 'create'|'edit', guildId, channelId, targetMessageId? }
 const rrWizardSessions = new Map();
 
 // ==========================================
-// ROLES Y PERMISOS OP
+// ROLES Y PERMISOS DE CONTROL
 // ==========================================
 const ALLOWED_STAFF_ROLES = [
   'co owner',
@@ -98,11 +108,30 @@ const OP_DISCORD_PERMS = [
   PermissionFlagsBits.ManageChannels
 ];
 
+function syncGrantedUsersToState() {
+  persistedState.grantedUsers = Array.from(grantedCommandUsers);
+  saveState();
+}
+
 async function fetchFreshMember(guild, userId) {
   if (!guild || !userId) return null;
-  return await guild.members
+  const fetched = await guild.members
     .fetch({ user: userId, force: true })
-    .catch(() => guild.members.cache.get(userId) || null);
+    .catch(() => null);
+  return fetched || guild.members.cache.get(userId) || null;
+}
+
+function hasStaffRoleName(member) {
+  if (!member || !member.roles || !member.roles.cache) return false;
+  return member.roles.cache.some((role) => {
+    const normalized = String(role.name || '').toLowerCase().trim();
+    return ALLOWED_STAFF_ROLES.includes(normalized);
+  });
+}
+
+function hasOpDiscordPermission(member) {
+  if (!member || !member.permissions) return false;
+  return OP_DISCORD_PERMS.some((perm) => member.permissions.has(perm));
 }
 
 function isPrimaryController(member, userId) {
@@ -110,11 +139,8 @@ function isPrimaryController(member, userId) {
   if (!member) return !BOT_OWNER_ID;
   if (member.guild && member.guild.ownerId === member.id) return true;
   if (!BOT_OWNER_ID) {
-    const hasRole = member.roles?.cache?.some((r) =>
-      ALLOWED_STAFF_ROLES.includes(r.name.toLowerCase().trim())
-    );
-    if (hasRole) return true;
-    return OP_DISCORD_PERMS.some((perm) => member.permissions?.has(perm));
+    if (hasStaffRoleName(member)) return true;
+    if (hasOpDiscordPermission(member)) return true;
   }
   return false;
 }
@@ -123,16 +149,17 @@ function canUseRestrictedCommands(member, userId, isExternalServer) {
   if (BOT_OWNER_ID && userId === BOT_OWNER_ID) return true;
   if (grantedCommandUsers.has(userId)) return true;
   if (isExternalServer) {
-    // En un server externo (User Install) el dueño del bot puede usarlo
     return !BOT_OWNER_ID || userId === BOT_OWNER_ID;
   }
   return isPrimaryController(member, userId);
 }
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 // ==========================================
-// YOUTUBE MONITOR (SIN REPETIDOS)
+// YOUTUBE MONITOR (CADA 10s, SIN REPETIR VIDEOS)
 // ==========================================
 function getGuildVideoConfig(guildId) {
   if (!persistedState.videoConfigs[guildId]) {
@@ -146,7 +173,7 @@ function getGuildVideoConfig(guildId) {
 }
 
 function decodeXml(str = '') {
-  return str
+  return String(str)
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
@@ -155,7 +182,7 @@ function decodeXml(str = '') {
 }
 
 function normalizeYouTubeUrl(raw = '') {
-  const clean = String(raw).trim();
+  const clean = String(raw || '').trim();
   if (!clean) return '';
   if (/^https?:\/\//i.test(clean)) return clean;
   const handle = clean.replace(/^@/, '');
@@ -163,11 +190,11 @@ function normalizeYouTubeUrl(raw = '') {
 }
 
 async function resolveYouTubeChannelId(input = '') {
-  const clean = String(input).trim();
+  const clean = String(input || '').trim();
   if (!clean) return null;
 
-  const ucMatch = clean.match(/(UC[\w-]{20,})/);
-  if (ucMatch) return ucMatch[1];
+  const directUcMatch = clean.match(/(UC[\w-]{20,})/);
+  if (directUcMatch) return directUcMatch[1];
 
   const handleMatch = clean.match(/@([\w.-]+)/);
   const targetUrl = clean.startsWith('http')
@@ -253,6 +280,7 @@ async function addYouTubeLinkToGuild(guildId, rawUrl) {
     };
   }
 
+  // Marca los videos actuales como ya vistos para NO anunciar videos viejos
   const existingEntries = await fetchYouTubeFeedEntries(channelId);
   const seenIds = existingEntries.map((e) => e.videoId);
 
@@ -302,6 +330,7 @@ function buildVideoConfigUI(guildId) {
 
 let watcherRunning = false;
 let watcherStarted = false;
+
 function startVideoWatcher10s() {
   if (watcherStarted) return;
   watcherStarted = true;
@@ -386,11 +415,11 @@ function startVideoWatcher10s() {
 }
 
 // ==========================================
-// REACTION ROLES: PARSEO LÍNEA POR LÍNEA
+// REACTION ROLES ("🥹 = @OG🥹", "🦊 = @furry🦊")
 // ==========================================
 function getEmojiKey(emoji) {
-  const match = emoji.match(/^<a?:\w+:(\d+)>$/);
-  return match ? match[1] : emoji;
+  const match = String(emoji || '').match(/^<a?:\w+:(\d+)>$/);
+  return match ? match[1] : String(emoji || '').trim();
 }
 
 function resolveGuildRole(guild, rawRoleText) {
@@ -467,7 +496,7 @@ function buildReactionRoleEmbed(title, description, mappings) {
 }
 
 // ==========================================
-// FORTNITE & TUNGTUNG HELPERS
+// FORTNITE THE END (1,000+ EMOJIS EN INGLÉS) & TUNGTUNG
 // ==========================================
 function emojiGrid(rows, cols, palette) {
   const lines = [];
@@ -534,6 +563,13 @@ function applyInstallContexts(builder, allowExternal) {
 }
 
 const commandBuilders = [
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('a')
+      .setDescription('Responde a'),
+    USER_INSTALL_ALLOWED_COMMANDS.has('a')
+  ),
+
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('reactionroles')
@@ -695,10 +731,9 @@ client.on('messageReactionRemove', async (reaction, user) => {
 });
 
 // ==========================================
-// INTERACCIONES
+// INTERACCIONES (SLASH COMMANDS, MODALS, BOTONES)
 // ==========================================
 client.on('interactionCreate', async (interaction) => {
-  // Detecta si el bot está realmente dentro del servidor o si viene por User Install
   const botInGuild = Boolean(
     interaction.guild && client.guilds.cache.has(interaction.guild.id)
   );
@@ -711,7 +746,10 @@ client.on('interactionCreate', async (interaction) => {
   if (interaction.isChatInputCommand()) {
     const cmd = interaction.commandName;
 
-    // Bloquear en servidores donde NO está el bot cualquier comando fuera de USER_INSTALL_ALLOWED_COMMANDS
+    if (cmd === 'a') {
+      return interaction.reply({ content: 'a' }).catch(() => {});
+    }
+
     if (isExternalServer && !USER_INSTALL_ALLOWED_COMMANDS.has(cmd)) {
       return interaction.reply({
         content: `🚫 El comando \`/${cmd}\` solo funciona en servidores donde el bot está invitado dentro.`,
@@ -756,16 +794,14 @@ client.on('interactionCreate', async (interaction) => {
 
       if (grantedCommandUsers.has(targetMember.id)) {
         grantedCommandUsers.delete(targetMember.id);
-        persistedState.grantedUsers = Array.from(grantedCommandUsers);
-        saveState();
+        syncGrantedUsersToState();
         return interaction.reply({
           content: `🔒 Command permission **revoked** for **${targetMember.user.username}** (\`${targetMember.id}\`).`,
           ephemeral: true
         });
       } else {
         grantedCommandUsers.add(targetMember.id);
-        persistedState.grantedUsers = Array.from(grantedCommandUsers);
-        saveState();
+        syncGrantedUsersToState();
         return interaction.reply({
           content: `🔓 Command permission **granted** to **${targetMember.user.username}** (\`${targetMember.id}\`).`,
           ephemeral: true
@@ -906,7 +942,6 @@ client.on('interactionCreate', async (interaction) => {
       });
     }
 
-    // /nuke: funciona tanto dentro del server como por User Install (followUp)
     if (cmd === 'nuke') {
       const sendPublic = async (payload) => {
         if (!isExternalServer && interaction.channel && interaction.channel.isTextBased()) {
@@ -915,11 +950,7 @@ client.on('interactionCreate', async (interaction) => {
         return interaction.followUp(payload).catch(() => {});
       };
 
-      if (isExternalServer) {
-        await interaction.reply({ content: '☢️ **TACTICAL NUKE SEQUENCE INITIATED**' });
-      } else {
-        await interaction.reply({ content: '☢️ Tactical nuke sequence authorized!', ephemeral: true });
-      }
+      await interaction.reply({ content: '☢️ **TACTICAL NUKE SEQUENCE INITIATED**' });
 
       await sleep(2000);
       await sendPublic('tactical nuke incoming');
@@ -937,7 +968,6 @@ client.on('interactionCreate', async (interaction) => {
       return;
     }
 
-    // /fortnite: funciona tanto dentro del server como por User Install (followUp)
     if (cmd === 'fortnite') {
       const sendPublic = async (payload) => {
         if (!isExternalServer && interaction.channel && interaction.channel.isTextBased()) {
@@ -946,16 +976,9 @@ client.on('interactionCreate', async (interaction) => {
         return interaction.followUp(payload).catch(() => {});
       };
 
-      if (isExternalServer) {
-        await interaction.reply({
-          content: '🌌 **FORTNITE — THE END (BLACK HOLE)** 🕳️ Launching 1,000+ emoji recreation...'
-        });
-      } else {
-        await interaction.reply({
-          content: '🌌 **FORTNITE — THE END (BLACK HOLE)** 🕳️ Launching 1,000+ emoji recreation...',
-          ephemeral: true
-        });
-      }
+      await interaction.reply({
+        content: '🌌 **FORTNITE — THE END (BLACK HOLE)** 🕳️ Launching 1,000+ emoji recreation...'
+      });
 
       const scene1 = emojiGrid(16, 18, ['🚀', '💥', '⚡', '🌌', '🔥', '☄️']);
       await sendPublic(
