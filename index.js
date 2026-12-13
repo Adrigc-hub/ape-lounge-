@@ -10,15 +10,15 @@ const {
 
 const TOKEN = process.env.TOKEN;
 const CLIENT_ID = process.env.CLIENT_ID;
-const GUILD_ID = process.env.GUILD_ID; // Opcional: si lo pones, registra al instante en ese servidor
+const GUILD_ID = process.env.GUILD_ID; // Optional: registers instantly in this guild
 
 if (!TOKEN || !CLIENT_ID) {
-  console.error('Faltan TOKEN o CLIENT_ID en las variables de entorno.');
+  console.error('Missing TOKEN or CLIENT_ID environment variables.');
   process.exit(1);
 }
 
 // ==========================================
-// ROLES, PERMISOS Y PERMISOS DE COMANDOS
+// ROLES, PERMISSIONS & COMMAND ACCESS
 // ==========================================
 const ALLOWED_STAFF_ROLES = [
   'co owner',
@@ -38,11 +38,7 @@ const OP_DISCORD_PERMS = [
   PermissionFlagsBits.ManageChannels
 ];
 
-// IDs de usuarios a los que se les dio permiso con /givecommandspermission
 const grantedCommandUsers = new Set();
-
-// Si defines BOT_OWNER_ID en el entorno, solo ese ID (o el dueño del servidor)
-// controla permisos por defecto; si no, quien tenga rol/permiso OP o dueño del server.
 const BOT_OWNER_ID = process.env.BOT_OWNER_ID || null;
 
 async function fetchFreshMember(guild, userId) {
@@ -74,6 +70,37 @@ function canUseRestrictedCommands(member) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Builds a dense emoji block (each emoji is 1 full emoji character)
+function emojiGrid(rows, cols, palette) {
+  const lines = [];
+  for (let r = 0; r < rows; r++) {
+    let line = '';
+    for (let c = 0; c < cols; c++) {
+      line += palette[(r + c) % palette.length];
+    }
+    lines.push(line);
+  }
+  return lines.join('\n');
+}
+
+function buildBlackHoleArt(size = 18) {
+  const lines = [];
+  const center = (size - 1) / 2;
+  for (let y = 0; y < size; y++) {
+    let row = '';
+    for (let x = 0; x < size; x++) {
+      const dist = Math.hypot(x - center, y - center);
+      if (dist < 2.2) row += '🌀';
+      else if (dist < 4.5) row += '⚫';
+      else if (dist < 6.8) row += '🕳️';
+      else if (dist < 8.4) row += '🌌';
+      else row += (x + y) % 2 === 0 ? '✨' : '🌑';
+    }
+    lines.push(row);
+  }
+  return lines.join('\n');
+}
+
 const TUNGTUNG_VARIATIONS = [
   'what if, what if you tung tung shut up',
   'what if... tung tung sahur decided to take a 5 minute nap instead of yelling?',
@@ -88,8 +115,7 @@ const TUNGTUNG_VARIATIONS = [
 ];
 
 // ==========================================
-// COMANDOS: /nuke, /fortnite, /dm,
-// /givecommandspermission, /tungtungmute
+// SLASH COMMANDS
 // ==========================================
 const commandBuilders = [
   new SlashCommandBuilder()
@@ -98,7 +124,7 @@ const commandBuilders = [
 
   new SlashCommandBuilder()
     .setName('fortnite')
-    .setDescription('Recrea con emojis y mensajes el evento final del agujero negro (The End)'),
+    .setDescription('Recreates Fortnite Chapter 1 The End (Black Hole) event in English with 1,000+ emojis'),
 
   new SlashCommandBuilder()
     .setName('dm')
@@ -112,22 +138,22 @@ const commandBuilders = [
 
   new SlashCommandBuilder()
     .setName('givecommandspermission')
-    .setDescription('Da o quita permiso a un usuario para usar los comandos restringidos')
+    .setDescription('Grant or revoke permission for a user to run restricted commands')
     .addUserOption((opt) =>
-      opt.setName('user').setDescription('Selecciona al usuario')
+      opt.setName('user').setDescription('Select the user')
     )
     .addStringOption((opt) =>
-      opt.setName('username').setDescription('Nombre de usuario o ID del usuario')
+      opt.setName('username').setDescription('Username or User ID')
     ),
 
   new SlashCommandBuilder()
     .setName('tungtungmute')
-    .setDescription('Dice una frase tung tung 2 segundos antes de mutear a alguien')
+    .setDescription('Says a tung tung phrase 2 seconds before timing out a user')
     .addUserOption((opt) =>
-      opt.setName('user').setDescription('Usuario a mutear').setRequired(true)
+      opt.setName('user').setDescription('User to mute').setRequired(true)
     )
     .addIntegerOption((opt) =>
-      opt.setName('minutes').setDescription('Minutos de muteo (por defecto 5)')
+      opt.setName('minutes').setDescription('Timeout duration in minutes (default 5)')
     )
 ];
 
@@ -138,19 +164,19 @@ const client = new Client({
 });
 
 client.once('ready', async () => {
-  console.log(`Conectado como ${client.user.tag}`);
+  console.log(`Logged in as ${client.user.tag}`);
   const rest = new REST({ version: '10' }).setToken(TOKEN);
 
   try {
     if (GUILD_ID) {
       await rest.put(Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID), { body: commandsJSON });
-      console.log(`Registrados ${commandsJSON.length} comandos en el servidor ${GUILD_ID}.`);
+      console.log(`Registered ${commandsJSON.length} commands in guild ${GUILD_ID}.`);
     } else {
       await rest.put(Routes.applicationCommands(CLIENT_ID), { body: commandsJSON });
-      console.log(`Registrados ${commandsJSON.length} comandos globales.`);
+      console.log(`Registered ${commandsJSON.length} global commands.`);
     }
   } catch (err) {
-    console.error('Error registrando comandos:', err);
+    console.error('Error registering commands:', err);
   }
 });
 
@@ -165,7 +191,7 @@ client.on('interactionCreate', async (interaction) => {
   if (cmd === 'givecommandspermission') {
     if (!isPrimaryController(actorMember)) {
       return interaction.reply({
-        content: '🚫 Solo tú (el controlador principal del bot) puedes dar permisos de comandos.',
+        content: '🚫 Only the primary command controller can grant or revoke command permissions.',
         ephemeral: true
       });
     }
@@ -192,7 +218,7 @@ client.on('interactionCreate', async (interaction) => {
 
     if (!targetMember) {
       return interaction.reply({
-        content: '❌ No encontré a ese usuario en el servidor. Elige `user` o escribe su nombre de usuario exacto.',
+        content: '❌ User not found in this server. Pick `user` or enter an exact username/ID.',
         ephemeral: true
       });
     }
@@ -200,13 +226,13 @@ client.on('interactionCreate', async (interaction) => {
     if (grantedCommandUsers.has(targetMember.id)) {
       grantedCommandUsers.delete(targetMember.id);
       return interaction.reply({
-        content: `🔒 Permiso de comandos **quitado** a **${targetMember.user.username}** (\`${targetMember.id}\`).`,
+        content: `🔒 Command permission **revoked** for **${targetMember.user.username}** (\`${targetMember.id}\`).`,
         ephemeral: true
       });
     } else {
       grantedCommandUsers.add(targetMember.id);
       return interaction.reply({
-        content: `🔓 Permiso de comandos **otorgado** a **${targetMember.user.username}** (\`${targetMember.id}\`). Ya puede usar los comandos.`,
+        content: `🔓 Command permission **granted** to **${targetMember.user.username}** (\`${targetMember.id}\`).`,
         ephemeral: true
       });
     }
@@ -214,7 +240,7 @@ client.on('interactionCreate', async (interaction) => {
 
   if ((cmd === 'nuke' || cmd === 'dm' || cmd === 'tungtungmute') && !canUseRestrictedCommands(actorMember)) {
     return interaction.reply({
-      content: '🚫 No tienes permiso para usar comandos. Pídele permiso al dueño con `/givecommandspermission`.',
+      content: '🚫 You do not have permission to use restricted commands.',
       ephemeral: true
     });
   }
@@ -242,39 +268,50 @@ client.on('interactionCreate', async (interaction) => {
 
   if (cmd === 'fortnite') {
     await interaction.reply({
-      content: '🌌 **FORTNITE — THE END (EL AGUJERO NEGRO)** 🕳️ Recreando evento en emojis...',
+      content: '🌌 **FORTNITE — THE END (BLACK HOLE)** 🕳️ Launching 1,000+ emoji recreation...',
       ephemeral: true
     });
 
     const ch = interaction.channel;
     if (!ch || !ch.isTextBased()) return;
 
-    await ch.send('🚀💥 **¡EL COHETE DESPEGA!** Múltiples cohetes abren grietas en el cielo... 🌌⚡').catch(() => {});
-    await sleep(2200);
-    await ch.send('☄️🌀 **¡EL METEORITO IMPACTA EL PUNTO CERO!** La energía empieza a distorsionar la isla... 🌋✨').catch(() => {});
-    await sleep(2200);
-    await ch.send('🌪️🏝️ **¡TODO ESTÁ SIENDO ABSORBIDO!** Edificios, árboles y el mapa entero vuelan hacia el centro... 🌊🏠🌳💨').catch(() => {});
-    await sleep(2200);
-    await ch.send('💥⚫ **¡COLAPSO TOTAL!** La luz se apaga de golpe y queda solo un **AGUJERO NEGRO**... 🕳️🌑').catch(() => {});
+    // Scene 1: Rockets & Rifts (~288 emojis)
+    const scene1 = emojiGrid(16, 18, ['🚀', '💥', '⚡', '🌌', '🔥', '☄️']);
+    await ch.send(
+      `🚀💥 **ROCKETS IGNITE & RIFT SKY TEARS OPEN!** Multiple rockets streak through the sky...\n${scene1}`
+    ).catch(() => {});
     await sleep(1800);
 
-    const blackHoleEmbed = new EmbedBuilder()
-      .setTitle('🕳️ ⚫ 🌌 THE BLACK HOLE 🌌 ⚫ 🕳️')
-      .setDescription(
-        '⚫⚫⚫⚫⚫⚫⚫⚫⚫\n' +
-        '⚫⚫⚫🌌✨🌌⚫⚫⚫\n' +
-        '⚫⚫🌌🕳️🕳️🕳️🌌⚫⚫\n' +
-        '⚫🌌🕳️⚫⚫⚫🕳️🌌⚫\n' +
-        '⚫🌌🕳️⚫🌀⚫🕳️🌌⚫\n' +
-        '⚫🌌🕳️⚫⚫⚫🕳️🌌⚫\n' +
-        '⚫⚫🌌🕳️🕳️🕳️🌌⚫⚫\n' +
-        '⚫⚫⚫🌌✨🌌⚫⚫⚫\n' +
-        '⚫⚫⚫⚫⚫⚫⚫⚫⚫\n\n' +
-        '*El mapa desapareció. Solo queda el agujero negro...*'
-      )
-      .setColor(0x090a0f);
+    // Scene 2: Meteor & Zero Point Overload (~288 emojis)
+    const scene2 = emojiGrid(16, 18, ['☄️', '🌀', '🔮', '⚡', '💥', '🌟']);
+    await ch.send(
+      `☄️🔮 **METEOR STRIKES THE ZERO POINT!** Reality warps in a blinding shockwave...\n${scene2}`
+    ).catch(() => {});
+    await sleep(1800);
 
-    await ch.send({ embeds: [blackHoleEmbed] }).catch(() => {});
+    // Scene 3: Island Vortex & Everything Pulled In (~288 emojis)
+    const scene3 = emojiGrid(16, 18, ['🌪️', '🏝️', '🌊', '🏠', '🌲', '💨']);
+    await ch.send(
+      `🌪️🏝️ **THE ISLAND IS SUCKED INTO THE VORTEX!** Terrain, buildings, and oceans spiral inward...\n${scene3}`
+    ).catch(() => {});
+    await sleep(1800);
+
+    // Scene 4: Giant Black Hole Art (324 emojis) + Void (~144 emojis)
+    const holeArt = buildBlackHoleArt(18); // 18 x 18 = 324 emojis
+    const voidGrid = emojiGrid(8, 18, ['⚫', '🕳️', '🌑', '⬛']); // 144 emojis
+
+    const embed = new EmbedBuilder()
+      .setTitle('🕳️ ⚫ 🌌 THE BLACK HOLE — EVERYTHING IS GONE 🌌 ⚫ 🕳️')
+      .setDescription(
+        `**1,000+ EMOJI EVENT SEQUENCE COMPLETE**\n` +
+        `The map collapsed into a single gravitational singularity...\n\n` +
+        `${holeArt}\n\n` +
+        `${voidGrid}`
+      )
+      .setColor(0x05060a)
+      .setFooter({ text: 'Fortnite Chapter 1 • The End (Black Hole)' });
+
+    await ch.send({ embeds: [embed] }).catch(() => {});
     return;
   }
 
@@ -284,16 +321,16 @@ client.on('interactionCreate', async (interaction) => {
     const targetMember = await fetchFreshMember(interaction.guild, targetUser.id);
 
     if (!targetMember) {
-      return interaction.reply({ content: '❌ No encontré a ese usuario en el servidor.', ephemeral: true });
+      return interaction.reply({ content: '❌ User not found in this server.', ephemeral: true });
     }
     if (!targetMember.moderatable) {
-      return interaction.reply({ content: '❌ No tengo permisos o jerarquía para mutear a este usuario.', ephemeral: true });
+      return interaction.reply({ content: '❌ Cannot timeout this user due to permissions or role hierarchy.', ephemeral: true });
     }
 
     const phrase = TUNGTUNG_VARIATIONS[Math.floor(Math.random() * TUNGTUNG_VARIATIONS.length)];
 
     await interaction.reply({
-      content: `🏏 Preparando tung tung mute para **${targetUser.tag}** en 2 segundos...`,
+      content: `🏏 Triggering tung tung mute for **${targetUser.tag}** in 2 seconds...`,
       ephemeral: true
     });
 
@@ -307,7 +344,7 @@ client.on('interactionCreate', async (interaction) => {
     await targetMember.timeout(minutes * 60 * 1000, `Tung Tung Mute: ${phrase}`).catch(() => null);
 
     if (ch && ch.isTextBased()) {
-      await ch.send(`🔇 **${targetUser.tag}** ha sido muteado por **${minutes} minuto(s)** after *"${phrase}"*.`).catch(() => {});
+      await ch.send(`🔇 **${targetUser.tag}** has been muted for **${minutes} minute(s)** after *"${phrase}"*.`).catch(() => {});
     }
     return;
   }
