@@ -1,6 +1,9 @@
+const fs = require('fs');
+const path = require('path');
 const {
   Client,
   GatewayIntentBits,
+  Partials,
   REST,
   Routes,
   SlashCommandBuilder,
@@ -12,6 +15,7 @@ const {
   ModalBuilder,
   TextInputBuilder,
   TextInputStyle,
+  RoleSelectMenuBuilder,
   ChannelType
 } = require('discord.js');
 
@@ -25,7 +29,49 @@ if (!TOKEN || !CLIENT_ID) {
 }
 
 // ==========================================
-// ROLES, PERMISOS Y PERMISOS DE COMANDOS
+// PERSISTENCIA EN DISCO (EVITA REPETIR VIDEOS)
+// ==========================================
+const DATA_FILE = path.join(__dirname, 'bot_data.json');
+
+function loadState() {
+  try {
+    if (fs.existsSync(DATA_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+      return {
+        grantedUsers: Array.isArray(raw.grantedUsers) ? raw.grantedUsers : [],
+        videoConfigs: raw.videoConfigs && typeof raw.videoConfigs === 'object' ? raw.videoConfigs : {},
+        reactionPanels: raw.reactionPanels && typeof raw.reactionPanels === 'object' ? raw.reactionPanels : {}
+      };
+    }
+  } catch (err) {
+    console.error('Error cargando bot_data.json:', err);
+  }
+  return {
+    grantedUsers: [],
+    videoConfigs: {},
+    reactionPanels: {}
+  };
+}
+
+const persistedState = loadState();
+
+function saveState() {
+  try {
+    fs.writeFileSync(DATA_FILE, JSON.stringify(persistedState, null, 2), 'utf8');
+  } catch (err) {
+    console.error('Error guardando bot_data.json:', err);
+  }
+}
+
+const grantedCommandUsers = new Set(persistedState.grantedUsers);
+const BOT_OWNER_ID = process.env.BOT_OWNER_ID || null;
+
+// Sesiones temporales para el asistente de /reactionroles y /rredit
+// userId -> { mode: 'create'|'edit', guildId, channelId, targetMessageId?, title, description, emojis: [] }
+const rrWizardSessions = new Map();
+
+// ==========================================
+// ROLES Y PERMISOS OP
 // ==========================================
 const ALLOWED_STAFF_ROLES = [
   'co owner',
@@ -44,23 +90,6 @@ const OP_DISCORD_PERMS = [
   PermissionFlagsBits.ManageRoles,
   PermissionFlagsBits.ManageChannels
 ];
-
-const grantedCommandUsers = new Set();
-const BOT_OWNER_ID = process.env.BOT_OWNER_ID || null;
-
-// Configuración por servidor para /videoannouncementsconfig
-// guildId -> { announcementChannelId, channels: [{ url, channelId, lastVideoId }] }
-const videoConfigByGuild = new Map();
-
-function getGuildVideoConfig(guildId) {
-  if (!videoConfigByGuild.has(guildId)) {
-    videoConfigByGuild.set(guildId, {
-      announcementChannelId: null,
-      channels: []
-    });
-  }
-  return videoConfigByGuild.get(guildId);
-}
 
 async function fetchFreshMember(guild, userId) {
   if (!guild || !userId) return null;
@@ -90,6 +119,20 @@ function canUseRestrictedCommands(member) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// ==========================================
+// YOUTUBE MONITOR (SIN REPETIDOS)
+// ==========================================
+function getGuildVideoConfig(guildId) {
+  if (!persistedState.videoConfigs[guildId]) {
+    persistedState.videoConfigs[guildId] = {
+      announcementChannelId: null,
+      channels: []
+    };
+    saveState();
+  }
+  return persistedState.videoConfigs[guildId];
+}
 
 function decodeXml(str = '') {
   return str
@@ -139,36 +182,80 @@ async function resolveYouTubeChannelId(input = '') {
   return idMatch ? idMatch[1] : null;
 }
 
-async function fetchLatestYouTubeVideo(ytUrl) {
-  const channelId = await resolveYouTubeChannelId(ytUrl);
-  if (!channelId) return null;
-
-  const feedUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`;
+async function fetchYouTubeFeedEntries(channelId) {
+  if (!channelId) return [];
+  const feedUrl = `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}&t=${Date.now()}`;
   const resp = await fetch(feedUrl, {
-    headers: { 'User-Agent': 'Mozilla/5.0', 'Cache-Control': 'no-cache' }
+    headers: {
+      'User-Agent': 'Mozilla/5.0',
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+      Pragma: 'no-cache'
+    }
   }).catch(() => null);
-  if (!resp || !resp.ok) return null;
+  if (!resp || !resp.ok) return [];
 
   const xml = await resp.text();
-  const entryMatch = xml.match(/<entry>([\s\S]*?)<\/entry>/i);
-  if (!entryMatch) return null;
+  const entries = [];
+  const entryRegex = /<entry>([\s\S]*?)<\/entry>/gi;
+  let match;
 
-  const entry = entryMatch[1];
-  const videoId = (entry.match(/<yt:videoId>([^<]+)<\/yt:videoId>/i) || [])[1]?.trim();
-  const rawTitle = (entry.match(/<title>([\s\S]*?)<\/title>/i) || [])[1]?.trim() || 'New YouTube Video';
-  const rawAuthor = (entry.match(/<name>([\s\S]*?)<\/name>/i) || [])[1]?.trim() || 'YouTube Channel';
-  const link =
-    (entry.match(/<link[^>]*href="([^"]+)"/i) || [])[1]?.trim() ||
-    (videoId ? `https://www.youtube.com/watch?v=${videoId}` : '');
+  while ((match = entryRegex.exec(xml)) !== null) {
+    const entry = match[1];
+    const videoId = (entry.match(/<yt:videoId>([^<]+)<\/yt:videoId>/i) || [])[1]?.trim();
+    const rawTitle = (entry.match(/<title>([\s\S]*?)<\/title>/i) || [])[1]?.trim() || 'New YouTube Video';
+    const rawAuthor = (entry.match(/<name>([\s\S]*?)<\/name>/i) || [])[1]?.trim() || 'YouTube Channel';
+    const publishedStr = (entry.match(/<published>([^<]+)<\/published>/i) || [])[1]?.trim();
+    const link =
+      (entry.match(/<link[^>]*href="([^"]+)"/i) || [])[1]?.trim() ||
+      (videoId ? `https://www.youtube.com/watch?v=${videoId}` : '');
 
-  if (!videoId || !link) return null;
+    if (videoId && link) {
+      entries.push({
+        videoId,
+        title: decodeXml(rawTitle),
+        author: decodeXml(rawAuthor),
+        publishedAt: publishedStr ? Date.parse(publishedStr) : 0,
+        url: link
+      });
+    }
+  }
 
-  return {
-    videoId,
-    title: decodeXml(rawTitle),
-    author: decodeXml(rawAuthor),
-    url: link
-  };
+  // Ordenar del más antiguo al más reciente para anunciar en orden si suben 2 seguidos
+  entries.sort((a, b) => a.publishedAt - b.publishedAt);
+  return entries;
+}
+
+async function addYouTubeLinkToGuild(guildId, rawUrl) {
+  const normalized = normalizeYouTubeUrl(rawUrl);
+  if (!normalized) return { ok: false, error: 'Enlace inválido.' };
+
+  const cfg = getGuildVideoConfig(guildId);
+  const exists = cfg.channels.some((c) => c.url.toLowerCase() === normalized.toLowerCase());
+  if (exists) {
+    return { ok: false, error: 'Ese enlace ya está en la lista.' };
+  }
+
+  const channelId = await resolveYouTubeChannelId(normalized);
+  if (!channelId) {
+    return {
+      ok: false,
+      error: 'No pude obtener el ID del canal de YouTube. Usa un enlace como `https://www.youtube.com/@canal` o `https://www.youtube.com/channel/UC...`.'
+    };
+  }
+
+  // Marcar TODOS los videos actuales del feed como ya vistos para NO anunciar videos viejos
+  const existingEntries = await fetchYouTubeFeedEntries(channelId);
+  const seenIds = existingEntries.map((e) => e.videoId);
+
+  cfg.channels.push({
+    url: normalized,
+    channelId,
+    addedAt: Date.now(),
+    announcedVideoIds: seenIds
+  });
+  saveState();
+
+  return { ok: true, url: normalized, initialCount: seenIds.length };
 }
 
 function buildVideoConfigUI(guildId) {
@@ -187,7 +274,7 @@ function buildVideoConfigUI(guildId) {
         inline: false
       },
       {
-        name: `Canales de YouTube monitoreados (cada 10s) — ${cfg.channels.length}`,
+        name: `Canales monitoreados (cada 10s, solo videos nuevos) — ${cfg.channels.length}`,
         value: linksText.slice(0, 1024),
         inline: false
       }
@@ -204,85 +291,136 @@ function buildVideoConfigUI(guildId) {
   return { embeds: [embed], components: [row] };
 }
 
-async function addYouTubeLinkToGuild(guildId, rawUrl) {
-  const normalized = normalizeYouTubeUrl(rawUrl);
-  if (!normalized) return { ok: false, error: 'Enlace inválido.' };
-
-  const cfg = getGuildVideoConfig(guildId);
-  const exists = cfg.channels.some((c) => c.url.toLowerCase() === normalized.toLowerCase());
-  if (exists) {
-    return { ok: false, error: 'Ese enlace ya está en la lista.' };
-  }
-
-  const channelId = await resolveYouTubeChannelId(normalized);
-  const latest = await fetchLatestYouTubeVideo(normalized);
-
-  cfg.channels.push({
-    url: normalized,
-    channelId: channelId || null,
-    lastVideoId: latest ? latest.videoId : null
-  });
-
-  return { ok: true, url: normalized, latest };
-}
-
+let watcherRunning = false;
 let watcherStarted = false;
 function startVideoWatcher10s() {
   if (watcherStarted) return;
   watcherStarted = true;
 
   setInterval(async () => {
-    for (const [guildId, cfg] of videoConfigByGuild.entries()) {
-      if (!cfg.announcementChannelId || cfg.channels.length === 0) continue;
+    if (watcherRunning) return;
+    watcherRunning = true;
 
-      const guild = client.guilds.cache.get(guildId);
-      if (!guild) continue;
+    try {
+      for (const [guildId, cfg] of Object.entries(persistedState.videoConfigs)) {
+        if (!cfg.announcementChannelId || !Array.isArray(cfg.channels) || cfg.channels.length === 0) {
+          continue;
+        }
 
-      const targetChannel = guild.channels.cache.get(cfg.announcementChannelId);
-      if (!targetChannel || !targetChannel.isTextBased()) continue;
+        const guild = client.guilds.cache.get(guildId);
+        if (!guild) continue;
 
-      for (const item of cfg.channels) {
-        try {
-          const latest = await fetchLatestYouTubeVideo(item.url);
-          if (!latest) continue;
+        const targetChannel = guild.channels.cache.get(cfg.announcementChannelId);
+        if (!targetChannel || !targetChannel.isTextBased()) continue;
 
-          if (!item.lastVideoId) {
-            item.lastVideoId = latest.videoId;
-            continue;
-          }
+        for (const item of cfg.channels) {
+          try {
+            if (!item.channelId) {
+              item.channelId = await resolveYouTubeChannelId(item.url);
+              if (!item.channelId) continue;
+            }
+            if (!Array.isArray(item.announcedVideoIds)) {
+              item.announcedVideoIds = [];
+            }
 
-          if (latest.videoId !== item.lastVideoId) {
-            item.lastVideoId = latest.videoId;
+            const entries = await fetchYouTubeFeedEntries(item.channelId);
+            if (entries.length === 0) continue;
 
-            const embed = new EmbedBuilder()
-              .setTitle(`🎬 ¡Nuevo video de ${latest.author}!`)
-              .setDescription(`**${latest.title}**\n\n👉 [Ver video en YouTube](${latest.url})`)
-              .setColor(0xff0000)
-              .setTimestamp();
+            // Si por algún motivo la lista estaba vacía, inicializamos con los actuales para evitar spam viejo
+            if (item.announcedVideoIds.length === 0) {
+              item.announcedVideoIds = entries.map((e) => e.videoId);
+              saveState();
+              continue;
+            }
 
-            const linkRow = new ActionRowBuilder().addComponents(
-              new ButtonBuilder()
-                .setLabel('Ir al video')
-                .setStyle(ButtonStyle.Link)
-                .setURL(latest.url)
+            const seenSet = new Set(item.announcedVideoIds);
+            const newVideos = entries.filter(
+              (entry) =>
+                !seenSet.has(entry.videoId) &&
+                (!item.addedAt || !entry.publishedAt || entry.publishedAt >= item.addedAt - 60000)
             );
 
-            await targetChannel
-              .send({
-                content: `🔔 Nuevo video publicado: ${latest.url}`,
-                embeds: [embed],
-                components: [linkRow]
-              })
-              .catch(() => {});
+            for (const video of newVideos) {
+              // Registrar ANTES de enviar para garantizar que nunca se repita
+              seenSet.add(video.videoId);
+              item.announcedVideoIds = Array.from(seenSet).slice(-100);
+              saveState();
+
+              const embed = new EmbedBuilder()
+                .setTitle(`🎬 ¡Nuevo video de ${video.author}!`)
+                .setDescription(`**${video.title}**\n\n👉 [Ver video en YouTube](${video.url})`)
+                .setColor(0xff0000)
+                .setTimestamp();
+
+              const linkRow = new ActionRowBuilder().addComponents(
+                new ButtonBuilder()
+                  .setLabel('Ir al video')
+                  .setStyle(ButtonStyle.Link)
+                  .setURL(video.url)
+              );
+
+              await targetChannel
+                .send({
+                  content: `🔔 Nuevo video publicado: ${video.url}`,
+                  embeds: [embed],
+                  components: [linkRow]
+                })
+                .catch(() => {});
+            }
+          } catch {
+            // Ignora fallos temporales de red
           }
-        } catch {
-          // Ignora errores temporales de red para no detener el ciclo
         }
       }
+    } finally {
+      watcherRunning = false;
     }
   }, 10 * 1000);
 }
 
+// ==========================================
+// UTILIDADES DE EMOJIS / REACTION ROLES
+// ==========================================
+function parseEmojiList(raw = '') {
+  // Soporta emojis separados por coma o espacio, incluyendo emojis custom <:nombre:id>
+  const customRegex = /<a?:\w+:\d+>/g;
+  const customs = raw.match(customRegex) || [];
+  let remainder = raw.replace(customRegex, ' ');
+
+  const parts = remainder
+    .split(/[\s,;|]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const result = [];
+  // Reconstruir manteniendo orden aproximado
+  const tokens = raw.trim().split(/[\s,;|]+/).filter(Boolean);
+  for (const tok of tokens) {
+    if (tok && !result.includes(tok)) {
+      result.push(tok);
+    }
+  }
+  return result.length ? result : [...customs, ...parts];
+}
+
+function getEmojiKey(emoji) {
+  // Si es custom <:name:12345>, la clave de reacción es su id "12345"; si es unicode, es el emoji mismo
+  const match = emoji.match(/^<a?:\w+:(\d+)>$/);
+  return match ? match[1] : emoji;
+}
+
+function buildReactionRoleEmbed(title, description, mappings) {
+  const lines = mappings.map((m) => `${m.emoji} ➔ <@&${m.roleId}>`);
+  return new EmbedBuilder()
+    .setTitle(title)
+    .setDescription(`${description}\n\n${lines.join('\n')}`)
+    .setColor(0x5865f2)
+    .setFooter({ text: 'Reacciona abajo para obtener o quitarte el rol' });
+}
+
+// ==========================================
+// FORTNITE & TUNGTUNG HELPERS
+// ==========================================
 function emojiGrid(rows, cols, palette) {
   const lines = [];
   for (let r = 0; r < rows; r++) {
@@ -331,8 +469,22 @@ const TUNGTUNG_VARIATIONS = [
 // ==========================================
 const commandBuilders = [
   new SlashCommandBuilder()
+    .setName('reactionroles')
+    .setDescription('Crea un panel de Reaction Roles (título, descripción, emojis y roles)'),
+
+  new SlashCommandBuilder()
+    .setName('rredit')
+    .setDescription('Edita un panel de Reaction Roles existente (título, descripción, emojis y roles)')
+    .addStringOption((opt) =>
+      opt
+        .setName('message_id')
+        .setDescription('ID del mensaje del panel de Reaction Roles a editar')
+        .setRequired(true)
+    ),
+
+  new SlashCommandBuilder()
     .setName('videoannouncementsconfig')
-    .setDescription('Configura canal de anuncios y enlaces de YouTube (revisa cada 10s)')
+    .setDescription('Configura canal de anuncios y enlaces de YouTube (revisa cada 10s sin repetir)')
     .addChannelOption((opt) =>
       opt
         .setName('channel')
@@ -389,7 +541,12 @@ const commandBuilders = [
 const commandsJSON = commandBuilders.map((c) => c.toJSON());
 
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers]
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMembers,
+    GatewayIntentBits.GuildMessageReactions
+  ],
+  partials: [Partials.Message, Partials.Channel, Partials.Reaction]
 });
 
 client.once('ready', async () => {
@@ -410,11 +567,60 @@ client.once('ready', async () => {
   }
 });
 
+// ==========================================
+// REACTION ROLES: DAR Y QUITAR ROLES AL REACCIONAR
+// ==========================================
+client.on('messageReactionAdd', async (reaction, user) => {
+  if (user.bot) return;
+  if (reaction.partial) {
+    await reaction.fetch().catch(() => null);
+  }
+  const msg = reaction.message;
+  if (!msg || !msg.guild) return;
+
+  const panel = persistedState.reactionPanels[msg.id];
+  if (!panel) return;
+
+  const key = reaction.emoji.id || reaction.emoji.name;
+  const mapping = panel.mappings.find((m) => m.emojiKey === key);
+  if (!mapping) return;
+
+  const member = await fetchFreshMember(msg.guild, user.id);
+  if (member) {
+    await member.roles.add(mapping.roleId).catch(() => {});
+  }
+});
+
+client.on('messageReactionRemove', async (reaction, user) => {
+  if (user.bot) return;
+  if (reaction.partial) {
+    await reaction.fetch().catch(() => null);
+  }
+  const msg = reaction.message;
+  if (!msg || !msg.guild) return;
+
+  const panel = persistedState.reactionPanels[msg.id];
+  if (!panel) return;
+
+  const key = reaction.emoji.id || reaction.emoji.name;
+  const mapping = panel.mappings.find((m) => m.emojiKey === key);
+  if (!mapping) return;
+
+  const member = await fetchFreshMember(msg.guild, user.id);
+  if (member) {
+    await member.roles.remove(mapping.roleId).catch(() => {});
+  }
+});
+
+// ==========================================
+// INTERACCIONES (SLASH COMMANDS, MODALS, MENÚS)
+// ==========================================
 client.on('interactionCreate', async (interaction) => {
   if (!interaction.guild) return;
 
   const actorMember = await fetchFreshMember(interaction.guild, interaction.user.id);
 
+  // 1. SLASH COMMANDS
   if (interaction.isChatInputCommand()) {
     const cmd = interaction.commandName;
 
@@ -455,12 +661,16 @@ client.on('interactionCreate', async (interaction) => {
 
       if (grantedCommandUsers.has(targetMember.id)) {
         grantedCommandUsers.delete(targetMember.id);
+        persistedState.grantedUsers = Array.from(grantedCommandUsers);
+        saveState();
         return interaction.reply({
           content: `🔒 Command permission **revoked** for **${targetMember.user.username}** (\`${targetMember.id}\`).`,
           ephemeral: true
         });
       } else {
         grantedCommandUsers.add(targetMember.id);
+        persistedState.grantedUsers = Array.from(grantedCommandUsers);
+        saveState();
         return interaction.reply({
           content: `🔓 Command permission **granted** to **${targetMember.user.username}** (\`${targetMember.id}\`).`,
           ephemeral: true
@@ -468,12 +678,114 @@ client.on('interactionCreate', async (interaction) => {
       }
     }
 
-    const restrictedCmds = new Set(['nuke', 'dm', 'tungtungmute', 'videoannouncementsconfig']);
+    const restrictedCmds = new Set([
+      'nuke',
+      'dm',
+      'tungtungmute',
+      'videoannouncementsconfig',
+      'reactionroles',
+      'rredit'
+    ]);
     if (restrictedCmds.has(cmd) && !canUseRestrictedCommands(actorMember)) {
       return interaction.reply({
         content: '🚫 You do not have permission to use restricted commands.',
         ephemeral: true
       });
+    }
+
+    // /reactionroles -> abre el template modal
+    if (cmd === 'reactionroles') {
+      rrWizardSessions.set(interaction.user.id, {
+        mode: 'create',
+        guildId: interaction.guild.id,
+        channelId: interaction.channel.id
+      });
+
+      const modal = new ModalBuilder()
+        .setCustomId('rr_template_modal')
+        .setTitle('Reaction Roles — Template');
+
+      const titleInput = new TextInputBuilder()
+        .setCustomId('rr_title')
+        .setLabel('1. Escribe el título')
+        .setStyle(TextInputStyle.Short)
+        .setPlaceholder('Ej. Elige tus roles')
+        .setRequired(true);
+
+      const descInput = new TextInputBuilder()
+        .setCustomId('rr_description')
+        .setLabel('2. Escribe la descripción')
+        .setStyle(TextInputStyle.Paragraph)
+        .setPlaceholder('Reacciona con el emoji correspondiente para recibir tu rol.')
+        .setRequired(true);
+
+      const emojisInput = new TextInputBuilder()
+        .setCustomId('rr_emojis')
+        .setLabel('3. Emojis para reaccionar (en orden)')
+        .setStyle(TextInputStyle.Short)
+        .setPlaceholder('Ej. 🎮 🎨 🔔')
+        .setRequired(true);
+
+      modal.addComponents(
+        new ActionRowBuilder().addComponents(titleInput),
+        new ActionRowBuilder().addComponents(descInput),
+        new ActionRowBuilder().addComponents(emojisInput)
+      );
+
+      return interaction.showModal(modal);
+    }
+
+    // /rredit -> abre el mismo template modal precargado con los datos del panel
+    if (cmd === 'rredit') {
+      const messageId = interaction.options.getString('message_id').trim();
+      const existing = persistedState.reactionPanels[messageId];
+
+      if (!existing || existing.guildId !== interaction.guild.id) {
+        return interaction.reply({
+          content: '❌ No encontré ningún panel de Reaction Roles con ese `message_id` en este servidor.',
+          ephemeral: true
+        });
+      }
+
+      rrWizardSessions.set(interaction.user.id, {
+        mode: 'edit',
+        guildId: interaction.guild.id,
+        channelId: existing.channelId,
+        targetMessageId: messageId
+      });
+
+      const modal = new ModalBuilder()
+        .setCustomId('rr_template_modal')
+        .setTitle('Editar Reaction Roles — Template');
+
+      const titleInput = new TextInputBuilder()
+        .setCustomId('rr_title')
+        .setLabel('1. Escribe el título')
+        .setStyle(TextInputStyle.Short)
+        .setValue(existing.title.slice(0, 256))
+        .setRequired(true);
+
+      const descInput = new TextInputBuilder()
+        .setCustomId('rr_description')
+        .setLabel('2. Escribe la descripción')
+        .setStyle(TextInputStyle.Paragraph)
+        .setValue(existing.description.slice(0, 4000))
+        .setRequired(true);
+
+      const emojisInput = new TextInputBuilder()
+        .setCustomId('rr_emojis')
+        .setLabel('3. Emojis para reaccionar (en orden)')
+        .setStyle(TextInputStyle.Short)
+        .setValue(existing.mappings.map((m) => m.emoji).join(' '))
+        .setRequired(true);
+
+      modal.addComponents(
+        new ActionRowBuilder().addComponents(titleInput),
+        new ActionRowBuilder().addComponents(descInput),
+        new ActionRowBuilder().addComponents(emojisInput)
+      );
+
+      return interaction.showModal(modal);
     }
 
     if (cmd === 'videoannouncementsconfig') {
@@ -484,12 +796,15 @@ client.on('interactionCreate', async (interaction) => {
 
       const cfg = getGuildVideoConfig(interaction.guild.id);
       cfg.announcementChannelId = targetChannel.id;
+      saveState();
 
-      await addYouTubeLinkToGuild(interaction.guild.id, ytUrl);
-
+      const addResult = await addYouTubeLinkToGuild(interaction.guild.id, ytUrl);
       const ui = buildVideoConfigUI(interaction.guild.id);
+
       return interaction.editReply({
-        content: `✅ Configurado! Revisaré cada **10 segundos** en ${targetChannel}.`,
+        content: addResult.ok
+          ? `✅ Configurado en ${targetChannel}. Solo anunciará **videos nuevos** (revisando cada 10s, sin repetir anteriores).`
+          : `⚠️ Canal guardado en ${targetChannel}, pero: ${addResult.error}`,
         ...ui
       });
     }
@@ -615,30 +930,49 @@ client.on('interactionCreate', async (interaction) => {
     }
   }
 
-  if (interaction.isButton()) {
-    if (interaction.customId.startsWith('yt_add_btn_')) {
-      if (!canUseRestrictedCommands(actorMember)) {
-        return interaction.reply({ content: '🚫 Sin permiso para agregar enlaces.', ephemeral: true });
+  // 2. MODALS SUBMIT
+  if (interaction.isModalSubmit()) {
+    // Paso 4 del template: seleccionar los roles en orden para cada emoji
+    if (interaction.customId === 'rr_template_modal') {
+      const session = rrWizardSessions.get(interaction.user.id);
+      if (!session) {
+        return interaction.reply({ content: '❌ Sesión expirada. Vuelve a ejecutar `/reactionroles`.', ephemeral: true });
       }
 
-      const guildId = interaction.customId.replace('yt_add_btn_', '');
-      const modal = new ModalBuilder()
-        .setCustomId(`yt_add_modal_${guildId}`)
-        .setTitle('Agregar enlace de YouTube');
+      const title = interaction.fields.getTextInputValue('rr_title').trim();
+      const description = interaction.fields.getTextInputValue('rr_description').trim();
+      const rawEmojis = interaction.fields.getTextInputValue('rr_emojis').trim();
+      const emojis = parseEmojiList(rawEmojis).slice(0, 20);
 
-      const urlInput = new TextInputBuilder()
-        .setCustomId('yt_new_url')
-        .setLabel('Enlace del canal o @usuario de YouTube')
-        .setStyle(TextInputStyle.Short)
-        .setPlaceholder('https://www.youtube.com/@NombreCanal')
-        .setRequired(true);
+      if (emojis.length === 0) {
+        return interaction.reply({
+          content: '❌ Debes escribir al menos 1 emoji válido.',
+          ephemeral: true
+        });
+      }
 
-      modal.addComponents(new ActionRowBuilder().addComponents(urlInput));
-      return interaction.showModal(modal);
+      session.title = title;
+      session.description = description;
+      session.emojis = emojis;
+
+      const roleSelect = new RoleSelectMenuBuilder()
+        .setCustomId('rr_roles_select')
+        .setPlaceholder(`Selecciona ${emojis.length} rol(es) en orden para: ${emojis.join(' ')}`)
+        .setMinValues(emojis.length)
+        .setMaxValues(emojis.length);
+
+      const row = new ActionRowBuilder().addComponents(roleSelect);
+
+      return interaction.reply({
+        content:
+          `**4. Selecciona los roles** (en el mismo orden que tus emojis):\n` +
+          `Emojis elegidos (${emojis.length}): ${emojis.join('  ')}\n` +
+          `Selecciona exactamente **${emojis.length}** rol(es) abajo:`,
+        components: [row],
+        ephemeral: true
+      });
     }
-  }
 
-  if (interaction.isModalSubmit()) {
     if (interaction.customId.startsWith('yt_add_modal_')) {
       await interaction.deferReply({ ephemeral: true });
 
@@ -652,10 +986,114 @@ client.on('interactionCreate', async (interaction) => {
 
       const ui = buildVideoConfigUI(guildId);
       return interaction.editReply({
-        content: `✅ Agregado: **${res.url}**`,
+        content: `✅ Agregado: **${res.url}** (videos actuales marcados como vistos para anunciar solo los nuevos).`,
         ...ui
       });
     }
+  }
+
+  // 3. ROLE SELECT MENU (/reactionroles y /rredit)
+  if (interaction.isRoleSelectMenu() && interaction.customId === 'rr_roles_select') {
+    await interaction.deferReply({ ephemeral: true });
+
+    const session = rrWizardSessions.get(interaction.user.id);
+    if (!session || !session.emojis?.length) {
+      return interaction.editReply({ content: '❌ Sesión expirada. Vuelve a ejecutar el comando.' });
+    }
+
+    const selectedRoleIds = interaction.values; // Array de role IDs en orden de selección
+    const mappings = session.emojis.map((emoji, idx) => ({
+      emoji,
+      emojiKey: getEmojiKey(emoji),
+      roleId: selectedRoleIds[idx]
+    }));
+
+    const embed = buildReactionRoleEmbed(session.title, session.description, mappings);
+
+    // MODO CREAR (/reactionroles)
+    if (session.mode === 'create') {
+      const targetChannel = interaction.guild.channels.cache.get(session.channelId);
+      if (!targetChannel || !targetChannel.isTextBased()) {
+        return interaction.editReply({ content: '❌ No pude acceder al canal.' });
+      }
+
+      const panelMsg = await targetChannel.send({ embeds: [embed] }).catch(() => null);
+      if (!panelMsg) {
+        return interaction.editReply({ content: '❌ No pude enviar el mensaje de Reaction Roles.' });
+      }
+
+      for (const m of mappings) {
+        await panelMsg.react(m.emoji).catch(() => {});
+      }
+
+      persistedState.reactionPanels[panelMsg.id] = {
+        guildId: interaction.guild.id,
+        channelId: targetChannel.id,
+        title: session.title,
+        description: session.description,
+        mappings
+      };
+      saveState();
+      rrWizardSessions.delete(interaction.user.id);
+
+      return interaction.editReply({
+        content: `✅ Panel de Reaction Roles creado! ID del mensaje: \`${panelMsg.id}\` (guárdalo por si quieres editarlo con \`/rredit\`).`
+      });
+    }
+
+    // MODO EDITAR (/rredit)
+    if (session.mode === 'edit') {
+      const targetChannel = interaction.guild.channels.cache.get(session.channelId);
+      const panelMsg = targetChannel
+        ? await targetChannel.messages.fetch(session.targetMessageId).catch(() => null)
+        : null;
+
+      if (!panelMsg) {
+        return interaction.editReply({ content: '❌ No encontré el mensaje original para editarlo.' });
+      }
+
+      await panelMsg.edit({ embeds: [embed] }).catch(() => {});
+      await panelMsg.reactions.removeAll().catch(() => {});
+      for (const m of mappings) {
+        await panelMsg.react(m.emoji).catch(() => {});
+      }
+
+      persistedState.reactionPanels[panelMsg.id] = {
+        guildId: interaction.guild.id,
+        channelId: targetChannel.id,
+        title: session.title,
+        description: session.description,
+        mappings
+      };
+      saveState();
+      rrWizardSessions.delete(interaction.user.id);
+
+      return interaction.editReply({
+        content: `✅ Panel \`${panelMsg.id}\` actualizado con el nuevo título, descripción, emojis y roles.`
+      });
+    }
+  }
+
+  // 4. BOTÓN "+add" DE YOUTUBE
+  if (interaction.isButton() && interaction.customId.startsWith('yt_add_btn_')) {
+    if (!canUseRestrictedCommands(actorMember)) {
+      return interaction.reply({ content: '🚫 Sin permiso para agregar enlaces.', ephemeral: true });
+    }
+
+    const guildId = interaction.customId.replace('yt_add_btn_', '');
+    const modal = new ModalBuilder()
+      .setCustomId(`yt_add_modal_${guildId}`)
+      .setTitle('Agregar enlace de YouTube');
+
+    const urlInput = new TextInputBuilder()
+      .setCustomId('yt_new_url')
+      .setLabel('Enlace del canal o @usuario de YouTube')
+      .setStyle(TextInputStyle.Short)
+      .setPlaceholder('https://www.youtube.com/@NombreCanal')
+      .setRequired(true);
+
+    modal.addComponents(new ActionRowBuilder().addComponents(urlInput));
+    return interaction.showModal(modal);
   }
 });
 
