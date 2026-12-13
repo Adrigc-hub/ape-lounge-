@@ -19,7 +19,8 @@ const {
   TextInputBuilder,
   TextInputStyle,
   ChannelType,
-  ActivityType
+  ActivityType,
+  MessageFlags
 } = require('discord.js');
 const {
   joinVoiceChannel,
@@ -1187,7 +1188,7 @@ const commandBuilders = [
     .addStringOption(opt => opt.setName('b').setDescription('Option B').setRequired(true)),
   new SlashCommandBuilder().setName('fortune').setDescription('Open a digital fortune cookie'),
   new SlashCommandBuilder().setName('slots').setDescription('Spin a quick emoji slot machine')
-];
+].slice(0, 100);
 
 const allCommandNames = commandBuilders.map(c => c.name);
 const commandsJSON = commandBuilders.map(c => c.toJSON());
@@ -1242,7 +1243,7 @@ async function snapshotGuildInvites(guild) {
 client.on('inviteCreate', (invite) => {
   if (!invite.guild) return;
   const map = inviteCacheByGuild.get(invite.guild.id) || new Map();
-  map.set(invite.code, { uses: invite.uses || 0, inviterId: inv.inviter?.id || null });
+  map.set(invite.code, { uses: invite.uses || 0, inviterId: invite.inviter?.id || null });
   inviteCacheByGuild.set(invite.guild.id, map);
 });
 
@@ -2468,19 +2469,19 @@ client.on('interactionCreate', async (interaction) => {
     if (OP_STAFF_COMMANDS.has(cmd) && !hasAuthorizedRoleOrPerm(actorMember)) {
       return interaction.reply({
         content: '🚫 OP command locked. Requires **Co Owner, Owner, Staff, Control, Kurixxa\'s Helper**, or OP server permissions.',
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
       });
     }
 
     if (cmd !== 'dashboard' && cfg.disabledCommands.includes(cmd)) {
-      return interaction.reply({ content: `🔴 The command \`/${cmd}\` is currently disabled in the Web Dashboard.`, ephemeral: true });
+      return interaction.reply({ content: `🔴 The command \`/${cmd}\` is currently disabled in the Web Dashboard.`, flags: MessageFlags.Ephemeral });
     }
 
     const targetUserOption = interaction.options.getUser('user');
     if (SELF_PUNISH_BLOCKED.has(cmd) && targetUserOption && targetUserOption.id === interaction.user.id) {
       return interaction.reply({
         content: `❌ You cannot use \`/${cmd}\` on yourself!`,
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
       });
     }
 
@@ -2492,7 +2493,7 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply({
         content: `⚙️ You can configure **Ape Lounge** on the dashboard.`,
         components: [row],
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
       });
     }
 
@@ -2501,22 +2502,24 @@ client.on('interactionCreate', async (interaction) => {
       if (!vc) {
         return interaction.reply({
           content: '❌ Tienes que estar conectado a un canal de voz (`VC`) para usar `/nuke`.',
-          ephemeral: true
+          flags: MessageFlags.Ephemeral
         });
       }
 
       await interaction.reply({
         content: `☢️ **TACTICAL NUKE INCOMING** en ${vc}...`,
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
       });
 
       const played = await playVcSound(vc, interaction.guild, 'nuke');
       if (!played.ok) {
-        return interaction.followUp({ content: `❌ ${played.error}`, ephemeral: true });
+        return interaction.followUp({ content: `❌ ${played.error}`, flags: MessageFlags.Ephemeral });
       }
 
       const nukeSingleMessage = Array(50).fill('NUKE').join('\n');
-      await vc.send(nukeSingleMessage).catch(() => {});
+      if (vc.isTextBased()) {
+        await vc.send(nukeSingleMessage).catch(() => {});
+      }
       return;
     }
 
@@ -2525,21 +2528,23 @@ client.on('interactionCreate', async (interaction) => {
       if (!vc) {
         return interaction.reply({
           content: `❌ Tienes que estar conectado a un canal de voz (\`VC\`) para usar \`/${cmd}\`.`,
-          ephemeral: true
+          flags: MessageFlags.Ephemeral
         });
       }
 
       await interaction.reply({
         content: `🔊 Reproduciendo \`/${cmd}\` en ${vc}...`,
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
       });
 
       const played = await playVcSound(vc, interaction.guild, cmd);
       if (!played.ok) {
-        return interaction.followUp({ content: `❌ ${played.error}`, ephemeral: true });
+        return interaction.followUp({ content: `❌ ${played.error}`, flags: MessageFlags.Ephemeral });
       }
 
-      await vc.send(vcTrollMap.get(cmd)).catch(() => {});
+      if (vc.isTextBased()) {
+        await vc.send(vcTrollMap.get(cmd)).catch(() => {});
+      }
       return;
     }
 
@@ -2569,13 +2574,13 @@ client.on('interactionCreate', async (interaction) => {
       const note = interaction.options.getString('note') || '';
       const result = await publishVideoAlert(interaction.guild, cfg, platform, title, url, note);
       if (!result.ok) {
-        return interaction.reply({ content: `❌ ${result.error}`, ephemeral: true });
+        return interaction.reply({ content: `❌ ${result.error}`, flags: MessageFlags.Ephemeral });
       }
-      return interaction.reply({ content: `✅ Video alert sent to ${result.channel}!`, ephemeral: true });
+      return interaction.reply({ content: `✅ Video alert sent to ${result.channel}!`, flags: MessageFlags.Ephemeral });
     }
 
     if (cmd === 'rank') {
-      if (!cfg.plugins?.leveling) return interaction.reply({ content: '🔴 Leveling plugin is disabled.', ephemeral: true });
+      if (!cfg.plugins?.leveling) return interaction.reply({ content: '🔴 Leveling plugin is disabled.', flags: MessageFlags.Ephemeral });
       const target = interaction.options.getUser('user') || interaction.user;
       const uData = cfg.leveling.users[target.id] || { xp: 0, level: 0 };
       const needed = xpForNextLevel(uData.level);
@@ -2625,7 +2630,7 @@ client.on('interactionCreate', async (interaction) => {
     }
 
     if (cmd === 'ticket-panel') {
-      if (!cfg.plugins?.tickets) return interaction.reply({ content: '🔴 Tickets plugin is disabled.', ephemeral: true });
+      if (!cfg.plugins?.tickets) return interaction.reply({ content: '🔴 Tickets plugin is disabled.', flags: MessageFlags.Ephemeral });
       const title = interaction.options.getString('title') || '🎫 Support Tickets';
       const desc = interaction.options.getString('description') || 'Need help from Staff? Click **Open Ticket** below to create a private support channel.';
       const embed = new EmbedBuilder().setTitle(title).setDescription(desc).setColor(0x2dd4bf);
@@ -2633,14 +2638,14 @@ client.on('interactionCreate', async (interaction) => {
         new ButtonBuilder().setCustomId('ticket_open_btn').setLabel('Open Ticket').setEmoji('🎫').setStyle(ButtonStyle.Success)
       );
       await interaction.channel.send({ embeds: [embed], components: [row] });
-      return interaction.reply({ content: '✅ Ticket panel created!', ephemeral: true });
+      return interaction.reply({ content: '✅ Ticket panel created!', flags: MessageFlags.Ephemeral });
     }
 
     if (cmd === 'ticket-close') {
       const ticketInfo = cfg.tickets.openTickets[interaction.channel.id];
-      if (!ticketInfo) return interaction.reply({ content: '❌ This channel is not an active ticket.', ephemeral: true });
+      if (!ticketInfo) return interaction.reply({ content: '❌ This channel is not an active ticket.', flags: MessageFlags.Ephemeral });
       if (ticketInfo.ownerId !== interaction.user.id && !hasAuthorizedRoleOrPerm(actorMember)) {
-        return interaction.reply({ content: '🚫 Only the ticket owner or Staff can close this ticket.', ephemeral: true });
+        return interaction.reply({ content: '🚫 Only the ticket owner or Staff can close this ticket.', flags: MessageFlags.Ephemeral });
       }
       delete cfg.tickets.openTickets[interaction.channel.id];
       saveDB(db);
@@ -2652,17 +2657,17 @@ client.on('interactionCreate', async (interaction) => {
 
     if (cmd === 'ticket-add') {
       const ticketInfo = cfg.tickets.openTickets[interaction.channel.id];
-      if (!ticketInfo) return interaction.reply({ content: '❌ Run this inside an open ticket channel.', ephemeral: true });
+      if (!ticketInfo) return interaction.reply({ content: '❌ Run this inside an open ticket channel.', flags: MessageFlags.Ephemeral });
       const user = interaction.options.getUser('user');
       await interaction.channel.permissionOverwrites.edit(user.id, { ViewChannel: true, SendMessages: true, ReadMessageHistory: true });
       return interaction.reply(`✅ Added ${user} to this ticket.`);
     }
 
     if (cmd === 'tag') {
-      if (!cfg.plugins?.customCommands) return interaction.reply({ content: '🔴 Custom commands plugin is disabled.', ephemeral: true });
+      if (!cfg.plugins?.customCommands) return interaction.reply({ content: '🔴 Custom commands plugin is disabled.', flags: MessageFlags.Ephemeral });
       const name = interaction.options.getString('name').toLowerCase().trim();
       const resp = cfg.customCommands[name];
-      if (!resp) return interaction.reply({ content: `❌ Tag \`${name}\` not found. Use \`/tags\` to list available tags.`, ephemeral: true });
+      if (!resp) return interaction.reply({ content: `❌ Tag \`${name}\` not found. Use \`/tags\` to list available tags.`, flags: MessageFlags.Ephemeral });
       return interaction.reply(resp);
     }
 
@@ -2670,7 +2675,7 @@ client.on('interactionCreate', async (interaction) => {
       const keys = Object.keys(cfg.customCommands || {});
       return interaction.reply({
         content: keys.length ? `⚡ **Custom Tags:** ${keys.map(k => `\`${k}\``).join(', ')}` : 'No custom tags configured yet.',
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
       });
     }
 
@@ -2798,13 +2803,13 @@ client.on('interactionCreate', async (interaction) => {
 
     if (cmd === 'invitebot') {
       const url = `https://discord.com/api/oauth2/authorize?client_id=${CLIENT_ID}&permissions=8&scope=bot%20applications.commands`;
-      return interaction.reply({ content: `🔗 Invite **Ape Lounge**: ${url}`, ephemeral: true });
+      return interaction.reply({ content: `🔗 Invite **Ape Lounge**: ${url}`, flags: MessageFlags.Ephemeral });
     }
 
     if (cmd === 'rolecheck') {
       const u = interaction.options.getUser('user') || interaction.user;
       const m = await fetchFreshMember(interaction.guild, u.id);
-      if (!m) return interaction.reply({ content: '❌ Member not found.', ephemeral: true });
+      if (!m) return interaction.reply({ content: '❌ Member not found.', flags: MessageFlags.Ephemeral });
       const roles = m.roles.cache.filter(r => r.id !== interaction.guild.id).map(r => r.name);
       return interaction.reply({
         embeds: [new EmbedBuilder()
@@ -2831,7 +2836,7 @@ client.on('interactionCreate', async (interaction) => {
       ].filter(Boolean);
       return interaction.reply({
         content: `🛡️ Your key permissions: **${list.length ? list.join(', ') : 'Standard Member'}** | OP Role/Perm: **${hasAuthorizedRoleOrPerm(actorMember) ? 'Yes' : 'No'}**`,
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
       });
     }
 
@@ -2889,7 +2894,7 @@ client.on('interactionCreate', async (interaction) => {
       if (channelPanels.length === 0) {
         return interaction.reply({
           content: '❌ No reaction role panels created with `/reaction-roles` were found in this channel.',
-          ephemeral: true
+          flags: MessageFlags.Ephemeral
         });
       }
 
@@ -2907,16 +2912,16 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply({
         content: '✏️ Select which reaction role panel in this channel you want to edit:',
         components: [new ActionRowBuilder().addComponents(menu)],
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
       });
     }
 
     if (cmd === 'apply') {
       if (!cfg.plugins?.applications || !cfg.applications.open) {
-        return interaction.reply({ content: '🔴 **Applications are currently closed.** Please check back later!', ephemeral: true });
+        return interaction.reply({ content: '🔴 **Applications are currently closed.** Please check back later!', flags: MessageFlags.Ephemeral });
       }
       const keys = Object.keys(cfg.applications.templates);
-      if (keys.length === 0) return interaction.reply({ content: '⚠️ No application roles are configured yet.', ephemeral: true });
+      if (keys.length === 0) return interaction.reply({ content: '⚠️ No application roles are configured yet.', flags: MessageFlags.Ephemeral });
 
       const menu = new StringSelectMenuBuilder()
         .setCustomId('apply_select_role')
@@ -2927,14 +2932,14 @@ client.on('interactionCreate', async (interaction) => {
           value: k
         })));
 
-      return interaction.reply({ content: '📋 Choose an application below:', components: [new ActionRowBuilder().addComponents(menu)], ephemeral: true });
+      return interaction.reply({ content: '📋 Choose an application below:', components: [new ActionRowBuilder().addComponents(menu)], flags: MessageFlags.Ephemeral });
     }
 
     if (cmd === 'ban') {
       const user = interaction.options.getUser('user');
       const reason = interaction.options.getString('reason') || 'No reason provided';
       const member = await fetchFreshMember(interaction.guild, user.id);
-      if (!member || !member.bannable) return interaction.reply({ content: '❌ Cannot ban this user.', ephemeral: true });
+      if (!member || !member.bannable) return interaction.reply({ content: '❌ Cannot ban this user.', flags: MessageFlags.Ephemeral });
       await member.ban({ reason });
       await sendAuditLog(interaction.guild, cfg, '🔨 Member Banned', `**User:** ${user.tag}\n**By:** ${interaction.user.tag}\n**Reason:** ${reason}`, 0xf43f5e);
       return interaction.reply(`🔨 **${user.tag}** has been banned. Reason: *${reason}*`);
@@ -2943,15 +2948,15 @@ client.on('interactionCreate', async (interaction) => {
     if (cmd === 'checkban') {
       const userId = interaction.options.getString('userid').trim();
       const banInfo = await interaction.guild.bans.fetch(userId).catch(() => null);
-      if (!banInfo) return interaction.reply({ content: `✅ User ID \`${userId}\` is **not** banned.`, ephemeral: true });
-      return interaction.reply({ content: `🔨 User **${banInfo.user.tag}** (\`${userId}\`) is banned. Reason: *${banInfo.reason || 'None'}*`, ephemeral: true });
+      if (!banInfo) return interaction.reply({ content: `✅ User ID \`${userId}\` is **not** banned.`, flags: MessageFlags.Ephemeral });
+      return interaction.reply({ content: `🔨 User **${banInfo.user.tag}** (\`${userId}\`) is banned. Reason: *${banInfo.reason || 'None'}*`, flags: MessageFlags.Ephemeral });
     }
 
     if (cmd === 'softban') {
       const user = interaction.options.getUser('user');
       const reason = interaction.options.getString('reason') || 'Softban cleanup';
       const member = await fetchFreshMember(interaction.guild, user.id);
-      if (!member || !member.bannable) return interaction.reply({ content: '❌ Cannot softban this user.', ephemeral: true });
+      if (!member || !member.bannable) return interaction.reply({ content: '❌ Cannot softban this user.', flags: MessageFlags.Ephemeral });
       await member.ban({ deleteMessageSeconds: 604800, reason });
       await interaction.guild.members.unban(user.id, 'Softban complete').catch(() => {});
       return interaction.reply(`🧹 **${user.tag}** was softbanned (messages cleared).`);
@@ -2962,7 +2967,7 @@ client.on('interactionCreate', async (interaction) => {
       const minutes = Math.max(1, interaction.options.getInteger('minutes'));
       const reason = interaction.options.getString('reason') || 'Temporary ban';
       const member = await fetchFreshMember(interaction.guild, user.id);
-      if (!member || !member.bannable) return interaction.reply({ content: '❌ Cannot tempban this user.', ephemeral: true });
+      if (!member || !member.bannable) return interaction.reply({ content: '❌ Cannot tempban this user.', flags: MessageFlags.Ephemeral });
       await member.ban({ reason });
       setTimeout(() => interaction.guild.members.unban(user.id, 'Tempban expired').catch(() => {}), minutes * 60 * 1000);
       return interaction.reply(`⏳ **${user.tag}** tempbanned for **${minutes} minute(s)**.`);
@@ -2978,7 +2983,7 @@ client.on('interactionCreate', async (interaction) => {
       const user = interaction.options.getUser('user');
       const reason = interaction.options.getString('reason') || 'No reason provided';
       const member = await fetchFreshMember(interaction.guild, user.id);
-      if (!member || !member.kickable) return interaction.reply({ content: '❌ Cannot kick this user.', ephemeral: true });
+      if (!member || !member.kickable) return interaction.reply({ content: '❌ Cannot kick this user.', flags: MessageFlags.Ephemeral });
       await member.kick(reason);
       await sendAuditLog(interaction.guild, cfg, '👢 Member Kicked', `**User:** ${user.tag}\n**By:** ${interaction.user.tag}\n**Reason:** ${reason}`, 0xf59e0b);
       return interaction.reply(`👢 **${user.tag}** has been kicked. Reason: *${reason}*`);
@@ -2989,7 +2994,7 @@ client.on('interactionCreate', async (interaction) => {
       const minutes = interaction.options.getInteger('minutes');
       const reason = interaction.options.getString('reason') || 'No reason provided';
       const member = await fetchFreshMember(interaction.guild, user.id);
-      if (!member || !member.moderatable) return interaction.reply({ content: '❌ Cannot timeout this user.', ephemeral: true });
+      if (!member || !member.moderatable) return interaction.reply({ content: '❌ Cannot timeout this user.', flags: MessageFlags.Ephemeral });
       await member.timeout(minutes * 60 * 1000, reason);
       return interaction.reply(`🔇 **${user.tag}** has been timed out for **${minutes} minutes**. Reason: *${reason}*`);
     }
@@ -2997,7 +3002,7 @@ client.on('interactionCreate', async (interaction) => {
     if (cmd === 'untimeout') {
       const user = interaction.options.getUser('user');
       const member = await fetchFreshMember(interaction.guild, user.id);
-      if (!member || !member.moderatable) return interaction.reply({ content: '❌ Cannot modify this user.', ephemeral: true });
+      if (!member || !member.moderatable) return interaction.reply({ content: '❌ Cannot modify this user.', flags: MessageFlags.Ephemeral });
       await member.timeout(null);
       return interaction.reply(`🔊 Timeout removed for **${user.tag}**.`);
     }
@@ -3029,7 +3034,7 @@ client.on('interactionCreate', async (interaction) => {
     if (cmd === 'purge') {
       const amount = Math.min(100, Math.max(1, interaction.options.getInteger('amount')));
       const deleted = await interaction.channel.bulkDelete(amount, true).catch(() => null);
-      return interaction.reply({ content: `🗑️ Deleted **${deleted ? deleted.size : 0}** messages.`, ephemeral: true });
+      return interaction.reply({ content: `🗑️ Deleted **${deleted ? deleted.size : 0}** messages.`, flags: MessageFlags.Ephemeral });
     }
 
     if (cmd === 'purgeuser') {
@@ -3038,7 +3043,7 @@ client.on('interactionCreate', async (interaction) => {
       const msgs = await interaction.channel.messages.fetch({ limit }).catch(() => null);
       const userMsgs = msgs ? msgs.filter(m => m.author.id === user.id) : null;
       const deleted = userMsgs ? await interaction.channel.bulkDelete(userMsgs, true).catch(() => null) : null;
-      return interaction.reply({ content: `🧹 Deleted **${deleted ? deleted.size : 0}** messages from **${user.tag}**.`, ephemeral: true });
+      return interaction.reply({ content: `🧹 Deleted **${deleted ? deleted.size : 0}** messages from **${user.tag}**.`, flags: MessageFlags.Ephemeral });
     }
 
     if (cmd === 'slowmode') {
@@ -3054,12 +3059,12 @@ client.on('interactionCreate', async (interaction) => {
 
     if (cmd === 'afklist') {
       const entries = Array.from(afkUsers.entries()).map(([uid, r]) => `<@${uid}> — *${r}*`);
-      return interaction.reply({ content: entries.length ? `💤 **AFK Users:**\n${entries.join('\n')}` : '✅ Nobody is currently AFK.', ephemeral: true });
+      return interaction.reply({ content: entries.length ? `💤 **AFK Users:**\n${entries.join('\n')}` : '✅ Nobody is currently AFK.', flags: MessageFlags.Ephemeral });
     }
 
     if (cmd === 'clearafk') {
       afkUsers.delete(interaction.user.id);
-      return interaction.reply({ content: '✅ Your AFK status has been cleared.', ephemeral: true });
+      return interaction.reply({ content: '✅ Your AFK status has been cleared.', flags: MessageFlags.Ephemeral });
     }
 
     if (cmd === 'lock' || cmd === 'unlock') {
@@ -3072,7 +3077,7 @@ client.on('interactionCreate', async (interaction) => {
       const user = interaction.options.getUser('user');
       const nick = interaction.options.getString('nickname') || null;
       const member = await fetchFreshMember(interaction.guild, user.id);
-      if (!member || !member.manageable) return interaction.reply({ content: '❌ Cannot change nickname.', ephemeral: true });
+      if (!member || !member.manageable) return interaction.reply({ content: '❌ Cannot change nickname.', flags: MessageFlags.Ephemeral });
       await member.setNickname(nick);
       return interaction.reply(`✏️ Updated nickname for **${user.tag}** to **${nick || 'default'}**.`);
     }
@@ -3082,7 +3087,7 @@ client.on('interactionCreate', async (interaction) => {
       const user = interaction.options.getUser('user');
       const role = interaction.options.getRole('role');
       const member = await fetchFreshMember(interaction.guild, user.id);
-      if (!member) return interaction.reply({ content: '❌ Member not found.', ephemeral: true });
+      if (!member) return interaction.reply({ content: '❌ Member not found.', flags: MessageFlags.Ephemeral });
       if (action === 'add') {
         await member.roles.add(role);
         return interaction.reply(`✅ Added ${role} to **${user.tag}**.`);
@@ -3096,7 +3101,7 @@ client.on('interactionCreate', async (interaction) => {
       const user = interaction.options.getUser('user');
       const channel = interaction.options.getChannel('channel');
       const member = await fetchFreshMember(interaction.guild, user.id);
-      if (!member || !member.voice.channel) return interaction.reply({ content: '❌ User is not in a voice channel.', ephemeral: true });
+      if (!member || !member.voice.channel) return interaction.reply({ content: '❌ User is not in a voice channel.', flags: MessageFlags.Ephemeral });
       await member.voice.setChannel(channel);
       return interaction.reply(`🔊 Moved **${user.tag}** to ${channel}.`);
     }
@@ -3104,7 +3109,7 @@ client.on('interactionCreate', async (interaction) => {
     if (cmd === 'vckick') {
       const user = interaction.options.getUser('user');
       const member = await fetchFreshMember(interaction.guild, user.id);
-      if (!member || !member.voice.channel) return interaction.reply({ content: '❌ User is not in a voice channel.', ephemeral: true });
+      if (!member || !member.voice.channel) return interaction.reply({ content: '❌ User is not in a voice channel.', flags: MessageFlags.Ephemeral });
       await member.voice.disconnect();
       return interaction.reply(`🔇 Disconnected **${user.tag}** from voice.`);
     }
@@ -3118,7 +3123,7 @@ client.on('interactionCreate', async (interaction) => {
       ).catch(() => null);
       return interaction.reply({
         content: sent ? `✅ Sent DM to **${user.tag}** ([sent by *${senderName}*]).` : `❌ Could not DM **${user.tag}**.`,
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
       });
     }
 
@@ -3194,17 +3199,17 @@ client.on('interactionCreate', async (interaction) => {
 
     if (cmd === 'userid') {
       const u = interaction.options.getUser('user') || interaction.user;
-      return interaction.reply({ content: `🆔 ID for **${u.tag}**: \`${u.id}\``, ephemeral: true });
+      return interaction.reply({ content: `🆔 ID for **${u.tag}**: \`${u.id}\``, flags: MessageFlags.Ephemeral });
     }
 
     if (cmd === 'roleid') {
       const r = interaction.options.getRole('role');
-      return interaction.reply({ content: `🏷️ ID for **${r.name}**: \`${r.id}\``, ephemeral: true });
+      return interaction.reply({ content: `🏷️ ID for **${r.name}**: \`${r.id}\``, flags: MessageFlags.Ephemeral });
     }
 
     if (cmd === 'channelid') {
       const c = interaction.options.getChannel('channel') || interaction.channel;
-      return interaction.reply({ content: `📌 ID for **#${c.name}**: \`${c.id}\``, ephemeral: true });
+      return interaction.reply({ content: `📌 ID for **#${c.name}**: \`${c.id}\``, flags: MessageFlags.Ephemeral });
     }
 
     if (cmd === 'avatar') {
@@ -3215,7 +3220,7 @@ client.on('interactionCreate', async (interaction) => {
     if (cmd === 'banner') {
       const user = await interaction.options.getUser('user')?.fetch() || await interaction.user.fetch();
       const url = user.bannerURL({ size: 1024 });
-      if (!url) return interaction.reply({ content: `❌ **${user.tag}** does not have a banner set.`, ephemeral: true });
+      if (!url) return interaction.reply({ content: `❌ **${user.tag}** does not have a banner set.`, flags: MessageFlags.Ephemeral });
       return interaction.reply({ embeds: [new EmbedBuilder().setTitle(`${user.tag}'s Banner`).setImage(url).setColor(0x2dd4bf)] });
     }
 
@@ -3276,12 +3281,12 @@ client.on('interactionCreate', async (interaction) => {
       await interaction.channel.send({
         embeds: [new EmbedBuilder().setTitle(`📢 ${interaction.options.getString('title')}`).setDescription(interaction.options.getString('message')).setColor(0x2dd4bf).setTimestamp()]
       });
-      return interaction.reply({ content: '✅ Announcement posted!', ephemeral: true });
+      return interaction.reply({ content: '✅ Announcement posted!', flags: MessageFlags.Ephemeral });
     }
 
     if (cmd === 'say') {
       await interaction.channel.send(interaction.options.getString('text'));
-      return interaction.reply({ content: '✅ Sent!', ephemeral: true });
+      return interaction.reply({ content: '✅ Sent!', flags: MessageFlags.Ephemeral });
     }
 
     if (cmd === 'remind') {
@@ -3305,17 +3310,17 @@ client.on('interactionCreate', async (interaction) => {
 
     if (cmd === 'math') {
       const expr = interaction.options.getString('expression');
-      if (!/^[0-9+\-*/().\s%]+$/.test(expr)) return interaction.reply({ content: '❌ Invalid math expression.', ephemeral: true });
+      if (!/^[0-9+\-*/().\s%]+$/.test(expr)) return interaction.reply({ content: '❌ Invalid math expression.', flags: MessageFlags.Ephemeral });
       try {
         return interaction.reply(`🧮 \`${expr}\` = **${Function(`"use strict"; return (${expr})`)()}**`);
       } catch {
-        return interaction.reply({ content: '❌ Could not calculate expression.', ephemeral: true });
+        return interaction.reply({ content: '❌ Could not calculate expression.', flags: MessageFlags.Ephemeral });
       }
     }
 
     if (cmd === 'snipe') {
       const sniped = snipedMessages.get(interaction.channel.id);
-      if (!sniped) return interaction.reply({ content: '🕵️ Nothing to snipe here.', ephemeral: true });
+      if (!sniped) return interaction.reply({ content: '🕵️ Nothing to snipe here.', flags: MessageFlags.Ephemeral });
       return interaction.reply({
         embeds: [new EmbedBuilder().setAuthor({ name: sniped.author, iconURL: sniped.avatar }).setDescription(sniped.content).setColor(0xED4245).setTimestamp(sniped.time)]
       });
@@ -3331,7 +3336,7 @@ client.on('interactionCreate', async (interaction) => {
     if (cmd === 'percentchange') {
       const oldVal = interaction.options.getNumber('old_value');
       const newVal = interaction.options.getNumber('new_value');
-      if (oldVal === 0) return interaction.reply({ content: '❌ Old value cannot be 0.', ephemeral: true });
+      if (oldVal === 0) return interaction.reply({ content: '❌ Old value cannot be 0.', flags: MessageFlags.Ephemeral });
       const diff = newVal - oldVal;
       const pct = ((diff / Math.abs(oldVal)) * 100).toFixed(2);
       return interaction.reply(`📈 Change from **${oldVal}** to **${newVal}**: **${diff >= 0 ? '+' : ''}${pct}%** (${diff >= 0 ? '+' : ''}${diff})`);
@@ -3349,7 +3354,7 @@ client.on('interactionCreate', async (interaction) => {
       const d = interaction.options.getInteger('day');
       const birth = new Date(y, m - 1, d);
       if (isNaN(birth.getTime()) || birth > new Date()) {
-        return interaction.reply({ content: '❌ Enter a valid past birth date.', ephemeral: true });
+        return interaction.reply({ content: '❌ Enter a valid past birth date.', flags: MessageFlags.Ephemeral });
       }
       const today = new Date();
       let age = today.getFullYear() - y;
@@ -3361,7 +3366,7 @@ client.on('interactionCreate', async (interaction) => {
     if (cmd === 'roman') {
       const num = interaction.options.getInteger('number');
       const rom = toRoman(num);
-      if (!rom) return interaction.reply({ content: '❌ Enter an integer from 1 to 3999.', ephemeral: true });
+      if (!rom) return interaction.reply({ content: '❌ Enter an integer from 1 to 3999.', flags: MessageFlags.Ephemeral });
       return interaction.reply(`🏛️ **${num}** = **${rom}**`);
     }
 
@@ -3392,14 +3397,14 @@ client.on('interactionCreate', async (interaction) => {
       const matches = interaction.options.getString('text').match(/https?:\/\/[^\s]+/gi) || [];
       return interaction.reply({
         content: matches.length ? `🔎 Found URLs:\n${matches.slice(0, 15).join('\n')}` : '❌ No URLs found in text.',
-        ephemeral: true
+        flags: MessageFlags.Ephemeral
       });
     }
 
     if (cmd === 'randomnum') {
       const min = interaction.options.getInteger('min');
       const max = interaction.options.getInteger('max');
-      if (min > max) return interaction.reply({ content: '❌ Min must be less than or equal to max.', ephemeral: true });
+      if (min > max) return interaction.reply({ content: '❌ Min must be less than or equal to max.', flags: MessageFlags.Ephemeral });
       const n = Math.floor(Math.random() * (max - min + 1)) + min;
       return interaction.reply(`🔢 Random number (${min}–${max}): **${n}**`);
     }
@@ -3427,7 +3432,7 @@ client.on('interactionCreate', async (interaction) => {
 
     if (cmd === 'tz') {
       const offset = interaction.options.getNumber('utc_offset');
-      if (offset < -12 || offset > 14) return interaction.reply({ content: '❌ Offset must be between -12 and +14.', ephemeral: true });
+      if (offset < -12 || offset > 14) return interaction.reply({ content: '❌ Offset must be between -12 and +14.', flags: MessageFlags.Ephemeral });
       const shifted = new Date(Date.now() + offset * 3600 * 1000);
       return interaction.reply(`🌍 UTC${offset >= 0 ? `+${offset}` : offset}: **${shifted.toUTCString().replace('GMT', '')}**`);
     }
@@ -3464,7 +3469,7 @@ client.on('interactionCreate', async (interaction) => {
       const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*';
       let pass = '';
       for (let i = 0; i < len; i++) pass += chars[crypto.randomInt(0, chars.length)];
-      return interaction.reply({ content: `🔐 Generated password: \`${pass}\``, ephemeral: true });
+      return interaction.reply({ content: `🔐 Generated password: \`${pass}\``, flags: MessageFlags.Ephemeral });
     }
 
     if (cmd === 'hash') {
@@ -3481,7 +3486,7 @@ client.on('interactionCreate', async (interaction) => {
 
     if (cmd === 'color') {
       const raw = interaction.options.getString('hex').replace('#', '').trim();
-      if (!/^[0-9a-fA-F]{6}$/.test(raw)) return interaction.reply({ content: '❌ Provide a 6-digit hex color like `#2dd4bf`.', ephemeral: true });
+      if (!/^[0-9a-fA-F]{6}$/.test(raw)) return interaction.reply({ content: '❌ Provide a 6-digit hex color like `#2dd4bf`.', flags: MessageFlags.Ephemeral });
       return interaction.reply({ embeds: [new EmbedBuilder().setTitle(`Color #${raw.toUpperCase()}`).setColor(parseInt(raw, 16))] });
     }
 
@@ -3509,17 +3514,17 @@ client.on('interactionCreate', async (interaction) => {
       cfg.notes[uid] = cfg.notes[uid] || [];
       if (action === 'add') {
         const content = interaction.options.getString('content');
-        if (!content) return interaction.reply({ content: '❌ Provide note content.', ephemeral: true });
+        if (!content) return interaction.reply({ content: '❌ Provide note content.', flags: MessageFlags.Ephemeral });
         cfg.notes[uid].push(content);
         saveDB(db);
-        return interaction.reply({ content: '🗒️ Note saved!', ephemeral: true });
+        return interaction.reply({ content: '🗒️ Note saved!', flags: MessageFlags.Ephemeral });
       } else if (action === 'list') {
         const txt = cfg.notes[uid].length ? cfg.notes[uid].map((n, i) => `${i + 1}. ${n}`).join('\n') : 'No saved notes.';
-        return interaction.reply({ content: `🗒️ **Your Notes:**\n${txt}`, ephemeral: true });
+        return interaction.reply({ content: `🗒️ **Your Notes:**\n${txt}`, flags: MessageFlags.Ephemeral });
       } else {
         cfg.notes[uid] = [];
         saveDB(db);
-        return interaction.reply({ content: '🧹 Notes cleared.', ephemeral: true });
+        return interaction.reply({ content: '🧹 Notes cleared.', flags: MessageFlags.Ephemeral });
       }
     }
 
@@ -3527,15 +3532,15 @@ client.on('interactionCreate', async (interaction) => {
       const idx = interaction.options.getInteger('index') - 1;
       const uid = interaction.user.id;
       cfg.notes[uid] = cfg.notes[uid] || [];
-      if (idx < 0 || idx >= cfg.notes[uid].length) return interaction.reply({ content: '❌ Invalid note number.', ephemeral: true });
+      if (idx < 0 || idx >= cfg.notes[uid].length) return interaction.reply({ content: '❌ Invalid note number.', flags: MessageFlags.Ephemeral });
       const [removed] = cfg.notes[uid].splice(idx, 1);
       saveDB(db);
-      return interaction.reply({ content: `🗑️ Deleted note: *${removed}*`, ephemeral: true });
+      return interaction.reply({ content: `🗑️ Deleted note: *${removed}*`, flags: MessageFlags.Ephemeral });
     }
 
     if (cmd === 'noteinfo') {
       const count = (cfg.notes[interaction.user.id] || []).length;
-      return interaction.reply({ content: `🗒️ You have **${count}** saved note(s).`, ephemeral: true });
+      return interaction.reply({ content: `🗒️ You have **${count}** saved note(s).`, flags: MessageFlags.Ephemeral });
     }
 
     if (cmd === 'todo') {
@@ -3544,17 +3549,17 @@ client.on('interactionCreate', async (interaction) => {
       cfg.todos[uid] = cfg.todos[uid] || [];
       if (action === 'add') {
         const task = interaction.options.getString('task');
-        if (!task) return interaction.reply({ content: '❌ Provide a task.', ephemeral: true });
+        if (!task) return interaction.reply({ content: '❌ Provide a task.', flags: MessageFlags.Ephemeral });
         cfg.todos[uid].push(task);
         saveDB(db);
-        return interaction.reply({ content: `✅ Added task: **${task}**`, ephemeral: true });
+        return interaction.reply({ content: `✅ Added task: **${task}**`, flags: MessageFlags.Ephemeral });
       } else if (action === 'list') {
         const txt = cfg.todos[uid].length ? cfg.todos[uid].map((t, i) => `⬜ ${i + 1}. ${t}`).join('\n') : 'To-do list is empty.';
-        return interaction.reply({ content: `📋 **Your To-Do List:**\n${txt}`, ephemeral: true });
+        return interaction.reply({ content: `📋 **Your To-Do List:**\n${txt}`, flags: MessageFlags.Ephemeral });
       } else {
         cfg.todos[uid] = [];
         saveDB(db);
-        return interaction.reply({ content: '🎉 Cleared your to-do list!', ephemeral: true });
+        return interaction.reply({ content: '🎉 Cleared your to-do list!', flags: MessageFlags.Ephemeral });
       }
     }
 
@@ -3562,20 +3567,20 @@ client.on('interactionCreate', async (interaction) => {
       const idx = interaction.options.getInteger('index') - 1;
       const uid = interaction.user.id;
       cfg.todos[uid] = cfg.todos[uid] || [];
-      if (idx < 0 || idx >= cfg.todos[uid].length) return interaction.reply({ content: '❌ Invalid task number.', ephemeral: true });
+      if (idx < 0 || idx >= cfg.todos[uid].length) return interaction.reply({ content: '❌ Invalid task number.', flags: MessageFlags.Ephemeral });
       const [removed] = cfg.todos[uid].splice(idx, 1);
       saveDB(db);
-      return interaction.reply({ content: `✅ Removed task: *${removed}*`, ephemeral: true });
+      return interaction.reply({ content: `✅ Removed task: *${removed}*`, flags: MessageFlags.Ephemeral });
     }
 
     if (cmd === 'todoinfo') {
       const count = (cfg.todos[interaction.user.id] || []).length;
-      return interaction.reply({ content: `📋 You have **${count}** active task(s).`, ephemeral: true });
+      return interaction.reply({ content: `📋 You have **${count}** active task(s).`, flags: MessageFlags.Ephemeral });
     }
 
     if (cmd === 'pick') {
       const items = interaction.options.getString('options').split(',').map(s => s.trim()).filter(Boolean);
-      if (items.length < 2) return interaction.reply({ content: '❌ Enter at least 2 options separated by commas.', ephemeral: true });
+      if (items.length < 2) return interaction.reply({ content: '❌ Enter at least 2 options separated by commas.', flags: MessageFlags.Ephemeral });
       return interaction.reply(`🎯 I pick: **${items[Math.floor(Math.random() * items.length)]}**`);
     }
 
@@ -3613,7 +3618,7 @@ client.on('interactionCreate', async (interaction) => {
         const parsed = JSON.parse(interaction.options.getString('raw'));
         return interaction.reply(`\`\`\`json\n${JSON.stringify(parsed, null, 2).slice(0, 1800)}\n\`\`\``);
       } catch {
-        return interaction.reply({ content: '❌ Invalid JSON string.', ephemeral: true });
+        return interaction.reply({ content: '❌ Invalid JSON string.', flags: MessageFlags.Ephemeral });
       }
     }
 
@@ -3624,7 +3629,7 @@ client.on('interactionCreate', async (interaction) => {
         const resp = await fetch(target.startsWith('http') ? target : `https://${target}`);
         return interaction.reply(`🌐 **${target}** responded with status **${resp.status}** in **${Date.now() - start}ms**.`);
       } catch {
-        return interaction.reply({ content: `❌ Could not reach **${target}**.`, ephemeral: true });
+        return interaction.reply({ content: `❌ Could not reach **${target}**.`, flags: MessageFlags.Ephemeral });
       }
     }
 
@@ -3634,7 +3639,7 @@ client.on('interactionCreate', async (interaction) => {
         const inv = await client.fetchInvite(raw);
         return interaction.reply(`📨 Invite to **${inv.guild?.name || 'Server'}** | Members: **${inv.memberCount || 'N/A'}** | Expires: ${inv.expiresTimestamp ? `<t:${Math.floor(inv.expiresTimestamp / 1000)}:R>` : 'Never'}`);
       } catch {
-        return interaction.reply({ content: '❌ Invalid or expired invite.', ephemeral: true });
+        return interaction.reply({ content: '❌ Invalid or expired invite.', flags: MessageFlags.Ephemeral });
       }
     }
 
@@ -3741,11 +3746,11 @@ client.on('interactionCreate', async (interaction) => {
     const id = interaction.customId;
 
     if (id === 'ticket_open_btn') {
-      if (!cfg.plugins?.tickets) return interaction.reply({ content: '🔴 Tickets are disabled.', ephemeral: true });
+      if (!cfg.plugins?.tickets) return interaction.reply({ content: '🔴 Tickets are disabled.', flags: MessageFlags.Ephemeral });
 
       const existing = Object.entries(cfg.tickets.openTickets || {}).find(([, t]) => t.ownerId === interaction.user.id);
       if (existing && interaction.guild.channels.cache.has(existing[0])) {
-        return interaction.reply({ content: `⚠️ You already have an open ticket: <#${existing[0]}>`, ephemeral: true });
+        return interaction.reply({ content: `⚠️ You already have an open ticket: <#${existing[0]}>`, flags: MessageFlags.Ephemeral });
       }
 
       cfg.tickets.counter = (cfg.tickets.counter || 0) + 1;
@@ -3789,14 +3794,14 @@ client.on('interactionCreate', async (interaction) => {
 
       await ticketChannel.send({ content: `${interaction.user} ${supportRole || ''}`, embeds: [tEmbed], components: [tRow] });
       await sendAuditLog(interaction.guild, cfg, '🎫 Ticket Opened', `**Ticket:** ${ticketChannel}\n**Owner:** ${interaction.user.tag}`, 0x2dd4bf);
-      return interaction.reply({ content: `✅ Ticket created: ${ticketChannel}`, ephemeral: true });
+      return interaction.reply({ content: `✅ Ticket created: ${ticketChannel}`, flags: MessageFlags.Ephemeral });
     }
 
     if (id === 'ticket_close_btn') {
       const ticketInfo = cfg.tickets.openTickets[interaction.channel.id];
-      if (!ticketInfo) return interaction.reply({ content: '❌ Ticket data not found.', ephemeral: true });
+      if (!ticketInfo) return interaction.reply({ content: '❌ Ticket data not found.', flags: MessageFlags.Ephemeral });
       if (ticketInfo.ownerId !== interaction.user.id && !hasAuthorizedRoleOrPerm(actorMember)) {
-        return interaction.reply({ content: '🚫 Only the ticket owner or Staff can close this ticket.', ephemeral: true });
+        return interaction.reply({ content: '🚫 Only the ticket owner or Staff can close this ticket.', flags: MessageFlags.Ephemeral });
       }
       delete cfg.tickets.openTickets[interaction.channel.id];
       saveDB(db);
@@ -3810,7 +3815,7 @@ client.on('interactionCreate', async (interaction) => {
       if (!hasAuthorizedRoleOrPerm(actorMember)) {
         return interaction.reply({
           content: '🚫 Only **Co Owner, Owner, Staff, Control, Kurixxa\'s Helper**, or OP permission holders can review applications.',
-          ephemeral: true
+          flags: MessageFlags.Ephemeral
         });
       }
       const accepted = id.startsWith('app_accept_');
@@ -3837,7 +3842,7 @@ client.on('interactionCreate', async (interaction) => {
     if (interaction.customId === 'rr_pick_panel_to_edit') {
       const msgId = interaction.values[0];
       const panel = cfg.reactionRoles[msgId];
-      if (!panel) return interaction.reply({ content: '❌ Panel not found.', ephemeral: true });
+      if (!panel) return interaction.reply({ content: '❌ Panel not found.', flags: MessageFlags.Ephemeral });
 
       const pairsStr = Object.entries(panel.roles || {}).map(([e, r]) => `${e} = ${r}`).join('\n');
       const modal = new ModalBuilder().setCustomId(`rr_edit_modal_${msgId}`).setTitle('Edit Reaction Role Panel');
@@ -3852,7 +3857,7 @@ client.on('interactionCreate', async (interaction) => {
     if (interaction.customId === 'apply_select_role') {
       const key = interaction.values[0];
       const tpl = cfg.applications.templates[key];
-      if (!tpl) return interaction.reply({ content: '❌ That role no longer exists.', ephemeral: true });
+      if (!tpl) return interaction.reply({ content: '❌ That role no longer exists.', flags: MessageFlags.Ephemeral });
 
       const modal = new ModalBuilder().setCustomId(`submit_apply_${key}`).setTitle(`Apply: ${tpl.label}`.slice(0, 45));
       tpl.questions.slice(0, 5).forEach((q, idx) => {
@@ -3877,7 +3882,7 @@ client.on('interactionCreate', async (interaction) => {
 
       const { roleMap, lines } = parseRolePairs(interaction.guild, pairsRaw);
       if (Object.keys(roleMap).length === 0) {
-        return interaction.reply({ content: '❌ No valid roles found. Use `Emoji = @RoleName` or `Emoji = RoleID`.', ephemeral: true });
+        return interaction.reply({ content: '❌ No valid roles found. Use `Emoji = @RoleName` or `Emoji = RoleID`.', flags: MessageFlags.Ephemeral });
       }
 
       const embed = new EmbedBuilder().setTitle(title).setDescription(`${desc}\n\n${lines.join('\n')}`).setColor(0x2dd4bf);
@@ -3886,19 +3891,19 @@ client.on('interactionCreate', async (interaction) => {
         const oldPanel = cfg.reactionRoles[targetMsgId] || {};
         const targetChannel = oldPanel.channelId ? interaction.guild.channels.cache.get(oldPanel.channelId) : interaction.channel;
         const targetMsg = targetChannel ? await targetChannel.messages.fetch(targetMsgId).catch(() => null) : null;
-        if (!targetMsg) return interaction.reply({ content: '❌ Could not find that reaction role message.', ephemeral: true });
+        if (!targetMsg) return interaction.reply({ content: '❌ Could not find that reaction role message.', flags: MessageFlags.Ephemeral });
 
         await targetMsg.edit({ embeds: [embed] });
         cfg.reactionRoles[targetMsgId] = { channelId: targetChannel.id, title, description: desc, roles: roleMap };
         saveDB(db);
         for (const e of Object.keys(roleMap)) await enqueueRoleAction(() => targetMsg.react(e));
-        return interaction.reply({ content: '✅ Reaction role panel updated!', ephemeral: true });
+        return interaction.reply({ content: '✅ Reaction role panel updated!', flags: MessageFlags.Ephemeral });
       } else {
         const sentMsg = await interaction.channel.send({ embeds: [embed] });
         cfg.reactionRoles[sentMsg.id] = { channelId: interaction.channel.id, title, description: desc, roles: roleMap };
         saveDB(db);
         for (const e of Object.keys(roleMap)) await enqueueRoleAction(() => sentMsg.react(e));
-        return interaction.reply({ content: '✅ Reaction role panel created!', ephemeral: true });
+        return interaction.reply({ content: '✅ Reaction role panel created!', flags: MessageFlags.Ephemeral });
       }
     }
 
@@ -3924,7 +3929,7 @@ client.on('interactionCreate', async (interaction) => {
       );
 
       if (reviewChannel) await reviewChannel.send({ embeds: [embed], components: [buttons] });
-      return interaction.reply({ content: '✅ Your application has been submitted! You will receive a DM once reviewed.', ephemeral: true });
+      return interaction.reply({ content: '✅ Your application has been submitted! You will receive a DM once reviewed.', flags: MessageFlags.Ephemeral });
     }
   }
 });
@@ -3962,4 +3967,3 @@ client.on('messageReactionAdd', (r, u) => handleReaction(r, u, true));
 client.on('messageReactionRemove', (r, u) => handleReaction(r, u, false));
 
 client.login(TOKEN);
- 
