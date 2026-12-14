@@ -280,7 +280,6 @@ async function addYouTubeLinkToGuild(guildId, rawUrl) {
     };
   }
 
-  // Marca los videos actuales como ya vistos para NO anunciar videos viejos
   const existingEntries = await fetchYouTubeFeedEntries(channelId);
   const seenIds = existingEntries.map((e) => e.videoId);
 
@@ -943,28 +942,38 @@ client.on('interactionCreate', async (interaction) => {
     }
 
     if (cmd === 'nuke') {
-      const sendPublic = async (payload) => {
-        if (!isExternalServer && interaction.channel && interaction.channel.isTextBased()) {
-          return interaction.channel.send(payload).catch(() => {});
-        }
-        return interaction.followUp(payload).catch(() => {});
-      };
+      if (!isExternalServer && interaction.channel && interaction.channel.isTextBased()) {
+        const ch = interaction.channel;
+        await interaction.reply({ content: '☢️ Tactical nuke sequence authorized!', ephemeral: true });
 
+        await sleep(2000);
+        await ch.send('tactical nuke incoming').catch(() => {});
+
+        await sleep(5000);
+        await ch.send('Starting nuke countdown').catch(() => {});
+
+        for (let i = 1; i <= 5; i++) {
+          await sleep(1000);
+          await ch.send(`${i}...`).catch(() => {});
+        }
+
+        const nukeBurst = Array(380).fill('NUKE').join(' ').slice(0, 1990);
+        await ch.send(nukeBurst).catch(() => {});
+        return;
+      }
+
+      // Modo User Install (fuera del server): agrupa el conteo para evitar frenarse en "3..."
       await interaction.reply({ content: '☢️ **TACTICAL NUKE SEQUENCE INITIATED**' });
 
       await sleep(2000);
-      await sendPublic('tactical nuke incoming');
+      await interaction.followUp('tactical nuke incoming').catch(() => {});
 
-      await sleep(5000);
-      await sendPublic('Starting nuke countdown');
+      await sleep(4000);
+      await interaction.followUp('Starting nuke countdown\n1...\n2...\n3...\n4...\n5...').catch(() => {});
 
-      for (let i = 1; i <= 5; i++) {
-        await sleep(1000);
-        await sendPublic(`${i}...`);
-      }
-
+      await sleep(1000);
       const nukeBurst = Array(380).fill('NUKE').join(' ').slice(0, 1990);
-      await sendPublic(nukeBurst);
+      await interaction.followUp(nukeBurst).catch(() => {});
       return;
     }
 
