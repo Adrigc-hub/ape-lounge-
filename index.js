@@ -64,7 +64,7 @@ function createDefaultState() {
     videoConfigs: {},
     reactionPanels: {},
     autoRoles: {},
-    economy: {} // userId -> { balance, lastDaily }
+    economy: {}
   };
 }
 
@@ -1319,7 +1319,7 @@ client.on('interactionCreate', async (interaction) => {
       saveState();
 
       return interaction.reply({
-        content: `🎰 `[ ${r1} | ${r2} | ${r3} ]`\n${outcomeText} Balance actual: **${acc.balance.toLocaleString()}**.`
+        content: `🎰 [ ${r1} | ${r2} | ${r3} ]\n${outcomeText} Balance actual: **${acc.balance.toLocaleString()}**.`
       });
     }
 
