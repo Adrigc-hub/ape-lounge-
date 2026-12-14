@@ -36,20 +36,35 @@ const USER_INSTALL_ALLOWED_COMMANDS = new Set([
   'a',
   'nuke',
   'fortnite',
-  'dm'
+  'dm',
+  'balance',
+  'daily',
+  'coinflip',
+  'slots',
+  'dice',
+  'roast',
+  'vibecheck',
+  '8ball',
+  'ship',
+  'fortune'
 ]);
 
 // ==========================================
 // PERSISTENCIA EN DISCO (bot_data.json)
 // ==========================================
 const DATA_FILE = path.join(__dirname, 'bot_data.json');
+const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
+const STARTING_BALANCE = 1000;
+const DAILY_REWARD = 500;
+const DAILY_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
 function createDefaultState() {
   return {
     grantedUsers: [],
     videoConfigs: {},
     reactionPanels: {},
-    autoRoles: {}
+    autoRoles: {},
+    economy: {} // userId -> { balance, lastDaily }
   };
 }
 
@@ -62,7 +77,8 @@ function loadState() {
         grantedUsers: Array.isArray(raw.grantedUsers) ? raw.grantedUsers : [],
         videoConfigs: raw.videoConfigs && typeof raw.videoConfigs === 'object' ? raw.videoConfigs : {},
         reactionPanels: raw.reactionPanels && typeof raw.reactionPanels === 'object' ? raw.reactionPanels : {},
-        autoRoles: raw.autoRoles && typeof raw.autoRoles === 'object' ? raw.autoRoles : {}
+        autoRoles: raw.autoRoles && typeof raw.autoRoles === 'object' ? raw.autoRoles : {},
+        economy: raw.economy && typeof raw.economy === 'object' ? raw.economy : {}
       };
     }
   } catch (err) {
@@ -86,8 +102,11 @@ const grantedCommandUsers = new Set(persistedState.grantedUsers);
 const BOT_OWNER_ID = process.env.BOT_OWNER_ID || null;
 
 // Sesiones temporales para el asistente de /reaction_roles y /rredit
-// userId -> { mode: 'create'|'edit', guildId, channelId, targetMessageId? }
 const rrWizardSessions = new Map();
+
+// Almacén de mensajes eliminados para /snipe (últimas 5 horas)
+// channelId -> Array<{ authorTag, authorId, content, attachments, deletedAt, messageId }>
+const snipeStore = new Map();
 
 // ==========================================
 // ROLES Y PERMISOS DE CONTROL
@@ -158,6 +177,85 @@ function canUseRestrictedCommands(member, userId, isExternalServer) {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// ==========================================
+// ECONOMÍA / GAMBLING HELPERS
+// ==========================================
+function getUserEconomy(userId) {
+  if (!persistedState.economy[userId] || typeof persistedState.economy[userId] !== 'object') {
+    persistedState.economy[userId] = {
+      balance: STARTING_BALANCE,
+      lastDaily: 0
+    };
+    saveState();
+  }
+  if (typeof persistedState.economy[userId].balance !== 'number') {
+    persistedState.economy[userId].balance = STARTING_BALANCE;
+  }
+  if (typeof persistedState.economy[userId].lastDaily !== 'number') {
+    persistedState.economy[userId].lastDaily = 0;
+  }
+  return persistedState.economy[userId];
+}
+
+function addUserBalance(userId, delta) {
+  const acc = getUserEconomy(userId);
+  acc.balance = Math.max(0, Math.floor(acc.balance + delta));
+  saveState();
+  return acc.balance;
+}
+
+// ==========================================
+// SNIPE HELPERS (5 HORAS)
+// ==========================================
+function pruneExpiredSnipes(channelId, now = Date.now()) {
+  const list = snipeStore.get(channelId);
+  if (!list) return [];
+  const filtered = list.filter((item) => now - item.deletedAt <= FIVE_HOURS_MS);
+  if (filtered.length === 0) {
+    snipeStore.delete(channelId);
+    return [];
+  }
+  snipeStore.set(channelId, filtered);
+  return filtered;
+}
+
+function recordSnipedMessage(msg, now = Date.now()) {
+  if (!msg || !msg.channelId) return;
+  if (msg.author?.bot) return;
+
+  const content = msg.content && msg.content.trim().length > 0
+    ? msg.content.trim()
+    : null;
+  const attachments = msg.attachments && msg.attachments.size > 0
+    ? Array.from(msg.attachments.values()).map((a) => a.url)
+    : [];
+
+  if (!content && attachments.length === 0) return;
+
+  const existing = pruneExpiredSnipes(msg.channelId, now);
+  existing.unshift({
+    messageId: msg.id,
+    authorTag: msg.author ? (msg.author.globalName || msg.author.username) : 'Usuario desconocido',
+    authorId: msg.author ? msg.author.id : null,
+    authorAvatar: msg.author ? msg.author.displayAvatarURL() : null,
+    content: content || '[Sin texto, solo archivo/imagen]',
+    attachments,
+    deletedAt: now
+  });
+
+  snipeStore.set(msg.channelId, existing.slice(0, 50));
+}
+
+function formatTimeAgo(msAgo) {
+  const totalSec = Math.max(1, Math.floor(msAgo / 1000));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hrs > 0) return `${hrs}h ${mins}m`;
+  if (mins > 0) return `${mins}m ${secs}s`;
+  return `${secs}s`;
 }
 
 // ==========================================
@@ -586,6 +684,43 @@ const TUNGTUNG_VARIATIONS = [
 ];
 
 // ==========================================
+// FRASES DIVERTIDAS
+// ==========================================
+const ROAST_LINES = [
+  'tiene el WiFi de una papa conectada a un microondas.',
+  'es tan lento cargando que hasta el ping le dice "tú tranqui".',
+  'le habla al micrófono apagado como si el chat lo escuchara.',
+  'tiene más lag que un servidor de 2012 en hora pico.',
+  'siempre dice "ya voy" y aparece tres días después.'
+];
+
+const VIBE_VERDICTS = [
+  'Vibe legendaria de main character.',
+  'Vibe tranquila de tomar café sin mirar el reloj.',
+  'Vibe caótica pero con estilo.',
+  'Vibe de modo ahorro de batería.',
+  'Vibe de entrar a un call y no decir nada por 20 minutos.'
+];
+
+const EIGHT_BALL_ANSWERS = [
+  'Sí, sin dudarlo.',
+  'Probablemente sí, pero no hoy.',
+  'Pregunta de nuevo después de comer algo.',
+  'Ni en tus mejores sueños.',
+  'Las estrellas dicen que sí.',
+  'Muy dudoso, mejor ten plan B.',
+  '100% confirmado por el consejo.'
+];
+
+const FORTUNE_LINES = [
+  'Hoy te va a salir una racha buena si no apuestas todo de golpe.',
+  'Alguien va a borrar un mensaje y tú vas a usar `/snipe`.',
+  'Una idea rápida hoy se vuelve tu próximo proyecto favorito.',
+  'No confíes en el 1% de batería; carga el celular.',
+  'Hoy cae un buen momento para reírte en el chat.'
+];
+
+// ==========================================
 // SLASH COMMANDS (GUILD + USER INSTALL)
 // ==========================================
 function applyInstallContexts(builder, allowExternal) {
@@ -673,6 +808,205 @@ const commandBuilders = [
     false
   ),
 
+  // SNIPE (ÚLTIMAS 5 HORAS)
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('snipe')
+      .setDescription('Revisa los mensajes eliminados en este canal durante las últimas 5 horas')
+      .addIntegerOption((opt) =>
+        opt
+          .setName('cantidad')
+          .setDescription('Cuántos mensajes borrados mostrar (1 a 10, por defecto 1)')
+          .setMinValue(1)
+          .setMaxValue(10)
+      ),
+    false
+  ),
+
+  // GAMBLING
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('balance')
+      .setDescription('Revisa tus fichas de gambling')
+      .addUserOption((opt) =>
+        opt.setName('user').setDescription('Usuario a consultar')
+      ),
+    USER_INSTALL_ALLOWED_COMMANDS.has('balance')
+  ),
+
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('daily')
+      .setDescription('Reclama tus fichas diarias de gambling'),
+    USER_INSTALL_ALLOWED_COMMANDS.has('daily')
+  ),
+
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('coinflip')
+      .setDescription('Apuesta fichas a cara o cruz (2x)')
+      .addIntegerOption((opt) =>
+        opt.setName('amount').setDescription('Cantidad a apostar').setRequired(true).setMinValue(1)
+      )
+      .addStringOption((opt) =>
+        opt
+          .setName('side')
+          .setDescription('Elige cara o cruz')
+          .setRequired(true)
+          .addChoices(
+            { name: 'Cara (heads)', value: 'heads' },
+            { name: 'Cruz (tails)', value: 'tails' }
+          )
+      ),
+    USER_INSTALL_ALLOWED_COMMANDS.has('coinflip')
+  ),
+
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('slots')
+      .setDescription('Juega a la máquina tragamonedas y apuesta fichas')
+      .addIntegerOption((opt) =>
+        opt.setName('amount').setDescription('Cantidad a apostar').setRequired(true).setMinValue(1)
+      ),
+    USER_INSTALL_ALLOWED_COMMANDS.has('slots')
+  ),
+
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('dice')
+      .setDescription('Tira un dado y apuesta fichas (sacando 4, 5 o 6 ganas)')
+      .addIntegerOption((opt) =>
+        opt.setName('amount').setDescription('Cantidad a apostar').setRequired(true).setMinValue(1)
+      ),
+    USER_INSTALL_ALLOWED_COMMANDS.has('dice')
+  ),
+
+  // 5 COMANDOS DIVERTIDOS (PARA TODOS)
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('roast')
+      .setDescription('Lanza un roast divertido a ti o a alguien')
+      .addUserOption((opt) =>
+        opt.setName('user').setDescription('A quién quieres rostizar')
+      ),
+    USER_INSTALL_ALLOWED_COMMANDS.has('roast')
+  ),
+
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('vibecheck')
+      .setDescription('Revisa el vibe de alguien o tuyo')
+      .addUserOption((opt) =>
+        opt.setName('user').setDescription('Usuario a revisar')
+      ),
+    USER_INSTALL_ALLOWED_COMMANDS.has('vibecheck')
+  ),
+
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('8ball')
+      .setDescription('Hazle una pregunta a la bola mágica')
+      .addStringOption((opt) =>
+        opt.setName('question').setDescription('Tu pregunta').setRequired(true)
+      ),
+    USER_INSTALL_ALLOWED_COMMANDS.has('8ball')
+  ),
+
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('ship')
+      .setDescription('Mide el porcentaje de ship entre dos personas o cosas')
+      .addStringOption((opt) =>
+        opt.setName('first').setDescription('Primer nombre o @usuario').setRequired(true)
+      )
+      .addStringOption((opt) =>
+        opt.setName('second').setDescription('Segundo nombre o @usuario').setRequired(true)
+      ),
+    USER_INSTALL_ALLOWED_COMMANDS.has('ship')
+  ),
+
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('fortune')
+      .setDescription('Abre una galleta de la fortuna'),
+    USER_INSTALL_ALLOWED_COMMANDS.has('fortune')
+  ),
+
+  // 5 COMANDOS OP
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('opannounce')
+      .setDescription('[OP] Envía un anuncio en formato embed')
+      .addStringOption((opt) =>
+        opt.setName('message').setDescription('Texto del anuncio').setRequired(true)
+      )
+      .addChannelOption((opt) =>
+        opt
+          .setName('channel')
+          .setDescription('Canal destino (opcional)')
+          .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+      ),
+    false
+  ),
+
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('oppurge')
+      .setDescription('[OP] Borra mensajes recientes en el canal')
+      .addIntegerOption((opt) =>
+        opt
+          .setName('amount')
+          .setDescription('Cantidad de mensajes (1-100)')
+          .setRequired(true)
+          .setMinValue(1)
+          .setMaxValue(100)
+      ),
+    false
+  ),
+
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('oplock')
+      .setDescription('[OP] Bloquea el canal actual para @everyone'),
+    false
+  ),
+
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('opunlock')
+      .setDescription('[OP] Desbloquea el canal actual para @everyone'),
+    false
+  ),
+
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('opslowmode')
+      .setDescription('[OP] Cambia el slowmode del canal en segundos')
+      .addIntegerOption((opt) =>
+        opt
+          .setName('seconds')
+          .setDescription('Segundos de slowmode (0 para quitar)')
+          .setRequired(true)
+          .setMinValue(0)
+          .setMaxValue(21600)
+      ),
+    false
+  ),
+
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('opgivecoins')
+      .setDescription('[OP] Da o quita fichas de gambling a un usuario')
+      .addUserOption((opt) =>
+        opt.setName('user').setDescription('Usuario').setRequired(true)
+      )
+      .addIntegerOption((opt) =>
+        opt.setName('amount').setDescription('Cantidad (puede ser negativa para quitar)').setRequired(true)
+      ),
+    false
+  ),
+
+  // COMANDOS EXISTENTES
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('nuke')
@@ -733,7 +1067,9 @@ const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMembers,
-    GatewayIntentBits.GuildMessageReactions
+    GatewayIntentBits.GuildMessageReactions,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent
   ],
   partials: [Partials.Message, Partials.Channel, Partials.Reaction]
 });
@@ -754,6 +1090,20 @@ client.once('ready', async () => {
     }
   } catch (err) {
     console.error('Error registering commands:', err);
+  }
+});
+
+// ==========================================
+// SNIPE LISTENERS (5 HORAS)
+// ==========================================
+client.on('messageDelete', (message) => {
+  recordSnipedMessage(message, Date.now());
+});
+
+client.on('messageDeleteBulk', (messages) => {
+  const now = Date.now();
+  for (const msg of messages.values()) {
+    recordSnipedMessage(msg, now);
   }
 });
 
@@ -837,6 +1187,210 @@ client.on('interactionCreate', async (interaction) => {
       });
     }
 
+    // ==========================================
+    // COMANDOS DIVERTIDOS (PARA TODOS)
+    // ==========================================
+    if (cmd === 'roast') {
+      const target = interaction.options.getUser('user') || interaction.user;
+      const line = ROAST_LINES[Math.floor(Math.random() * ROAST_LINES.length)];
+      return interaction.reply({ content: `🔥 **${target}** ${line}` });
+    }
+
+    if (cmd === 'vibecheck') {
+      const target = interaction.options.getUser('user') || interaction.user;
+      const pct = Math.floor(Math.random() * 101);
+      const verdict = VIBE_VERDICTS[Math.floor(Math.random() * VIBE_VERDICTS.length)];
+      return interaction.reply({
+        content: `✨ **Vibe Check** de **${target}**: **${pct}%** — *${verdict}*`
+      });
+    }
+
+    if (cmd === '8ball') {
+      const question = interaction.options.getString('question');
+      const ans = EIGHT_BALL_ANSWERS[Math.floor(Math.random() * EIGHT_BALL_ANSWERS.length)];
+      return interaction.reply({
+        content: `🎱 **Pregunta:** ${question}\n**Respuesta:** *${ans}*`
+      });
+    }
+
+    if (cmd === 'ship') {
+      const first = interaction.options.getString('first');
+      const second = interaction.options.getString('second');
+      const pct = Math.floor(Math.random() * 101);
+      const filled = Math.round(pct / 10);
+      const bar = '❤️'.repeat(filled) + '🤍'.repeat(10 - filled);
+      return interaction.reply({
+        content: `💘 **Ship:** **${first}** + **${second}**\n${bar} **${pct}%**`
+      });
+    }
+
+    if (cmd === 'fortune') {
+      const f = FORTUNE_LINES[Math.floor(Math.random() * FORTUNE_LINES.length)];
+      return interaction.reply({ content: `🥠 **Galleta de la fortuna:** *"${f}"*` });
+    }
+
+    // ==========================================
+    // GAMBLING
+    // ==========================================
+    if (cmd === 'balance') {
+      const target = interaction.options.getUser('user') || interaction.user;
+      const acc = getUserEconomy(target.id);
+      return interaction.reply({
+        content: `🪙 **${target.username}** tiene **${acc.balance.toLocaleString()}** fichas.`
+      });
+    }
+
+    if (cmd === 'daily') {
+      const acc = getUserEconomy(interaction.user.id);
+      const now = Date.now();
+      const remaining = DAILY_COOLDOWN_MS - (now - acc.lastDaily);
+      if (remaining > 0) {
+        return interaction.reply({
+          content: `⏳ Ya reclamaste tu recompensa diaria. Vuelve en **${formatTimeAgo(remaining)}**.`,
+          ephemeral: true
+        });
+      }
+      acc.lastDaily = now;
+      acc.balance += DAILY_REWARD;
+      saveState();
+      return interaction.reply({
+        content: `🎁 Reclamaste **+${DAILY_REWARD}** fichas. Balance actual: **${acc.balance.toLocaleString()}** fichas.`
+      });
+    }
+
+    if (cmd === 'coinflip') {
+      const amount = interaction.options.getInteger('amount');
+      const side = interaction.options.getString('side');
+      const acc = getUserEconomy(interaction.user.id);
+
+      if (amount > acc.balance) {
+        return interaction.reply({
+          content: `❌ No tienes suficientes fichas. Tu balance es **${acc.balance.toLocaleString()}**.`,
+          ephemeral: true
+        });
+      }
+
+      const result = Math.random() < 0.5 ? 'heads' : 'tails';
+      const label = result === 'heads' ? 'Cara' : 'Cruz';
+
+      if (result === side) {
+        acc.balance += amount;
+        saveState();
+        return interaction.reply({
+          content: `🪙 Cayó **${label}**! Ganaste **+${amount.toLocaleString()}** fichas. Balance: **${acc.balance.toLocaleString()}**.`
+        });
+      } else {
+        acc.balance -= amount;
+        saveState();
+        return interaction.reply({
+          content: `🪙 Cayó **${label}**... Perdiste **-${amount.toLocaleString()}** fichas. Balance: **${acc.balance.toLocaleString()}**.`
+        });
+      }
+    }
+
+    if (cmd === 'slots') {
+      const amount = interaction.options.getInteger('amount');
+      const acc = getUserEconomy(interaction.user.id);
+
+      if (amount > acc.balance) {
+        return interaction.reply({
+          content: `❌ No tienes suficientes fichas. Tu balance es **${acc.balance.toLocaleString()}**.`,
+          ephemeral: true
+        });
+      }
+
+      const symbols = ['🍒', '🍋', '💎', '🔔', '🍀'];
+      const r1 = symbols[Math.floor(Math.random() * symbols.length)];
+      const r2 = symbols[Math.floor(Math.random() * symbols.length)];
+      const r3 = symbols[Math.floor(Math.random() * symbols.length)];
+
+      let payout = 0;
+      let outcomeText = `Perdiste **-${amount.toLocaleString()}** fichas.`;
+
+      if (r1 === r2 && r2 === r3) {
+        payout = amount * 4;
+        outcomeText = `🎉 **¡JACKPOT TRIPLE!** Ganaste **+${payout.toLocaleString()}** fichas.`;
+      } else if (r1 === r2 || r2 === r3 || r1 === r3) {
+        payout = Math.max(1, Math.floor(amount * 1.5));
+        outcomeText = `✨ **¡Par!** Ganaste **+${payout.toLocaleString()}** fichas.`;
+      }
+
+      acc.balance = acc.balance - amount + payout;
+      saveState();
+
+      return interaction.reply({
+        content: `🎰 `[ ${r1} | ${r2} | ${r3} ]`\n${outcomeText} Balance actual: **${acc.balance.toLocaleString()}**.`
+      });
+    }
+
+    if (cmd === 'dice') {
+      const amount = interaction.options.getInteger('amount');
+      const acc = getUserEconomy(interaction.user.id);
+
+      if (amount > acc.balance) {
+        return interaction.reply({
+          content: `❌ No tienes suficientes fichas. Tu balance es **${acc.balance.toLocaleString()}**.`,
+          ephemeral: true
+        });
+      }
+
+      const roll = Math.floor(Math.random() * 6) + 1;
+      if (roll >= 4) {
+        const win = roll === 6 ? amount * 2 : amount;
+        acc.balance += win;
+        saveState();
+        return interaction.reply({
+          content: `🎲 Sacaste **${roll}**! Ganaste **+${win.toLocaleString()}** fichas. Balance: **${acc.balance.toLocaleString()}**.`
+        });
+      } else {
+        acc.balance -= amount;
+        saveState();
+        return interaction.reply({
+          content: `🎲 Sacaste **${roll}**... Perdiste **-${amount.toLocaleString()}** fichas. Balance: **${acc.balance.toLocaleString()}**.`
+        });
+      }
+    }
+
+    // ==========================================
+    // SNIPE (ÚLTIMAS 5 HORAS)
+    // ==========================================
+    if (cmd === 'snipe') {
+      const count = interaction.options.getInteger('cantidad') || 1;
+      const now = Date.now();
+      const validMessages = pruneExpiredSnipes(interaction.channelId, now);
+
+      if (validMessages.length === 0) {
+        return interaction.reply({
+          content: '🕵️ No hay mensajes eliminados en las **últimas 5 horas** en este canal.',
+          ephemeral: true
+        });
+      }
+
+      const slice = validMessages.slice(0, count);
+      const embed = new EmbedBuilder()
+        .setTitle(`🕵️ Mensajes eliminados (últimas 5 horas) — ${slice.length}/${validMessages.length}`)
+        .setColor(0x2b2d31)
+        .setTimestamp();
+
+      for (let i = 0; i < slice.length; i++) {
+        const item = slice[i];
+        const ago = formatTimeAgo(now - item.deletedAt);
+        const attachLine = item.attachments.length
+          ? `\n📎 Archivos: ${item.attachments.join(', ')}`
+          : '';
+        embed.addFields({
+          name: `${i + 1}. ${item.authorTag} — hace ${ago}`,
+          value: `${item.content.slice(0, 900)}${attachLine}`.slice(0, 1024),
+          inline: false
+        });
+      }
+
+      return interaction.reply({ embeds: [embed] });
+    }
+
+    // ==========================================
+    // PERMISOS Y COMANDOS OP
+    // ==========================================
     if (cmd === 'givecommandspermission') {
       if (!isPrimaryController(actorMember, interaction.user.id)) {
         return interaction.reply({
@@ -896,11 +1450,79 @@ client.on('interactionCreate', async (interaction) => {
       'videoannouncementsconfig',
       'reaction_roles',
       'rredit',
-      'instaroleadd'
+      'instaroleadd',
+      'opannounce',
+      'oppurge',
+      'oplock',
+      'opunlock',
+      'opslowmode',
+      'opgivecoins'
     ]);
     if (restrictedCmds.has(cmd) && !canUseRestrictedCommands(actorMember, interaction.user.id, isExternalServer)) {
       return interaction.reply({
         content: '🚫 You do not have permission to use restricted commands.',
+        ephemeral: true
+      });
+    }
+
+    if (cmd === 'opannounce') {
+      const msgText = interaction.options.getString('message');
+      const targetCh = interaction.options.getChannel('channel') || interaction.channel;
+      if (!targetCh || !targetCh.isTextBased()) {
+        return interaction.reply({ content: '❌ Canal inválido.', ephemeral: true });
+      }
+      const embed = new EmbedBuilder()
+        .setTitle('📢 Anuncio OP')
+        .setDescription(msgText)
+        .setColor(0xfee75c)
+        .setTimestamp();
+      await targetCh.send({ embeds: [embed] }).catch(() => null);
+      return interaction.reply({ content: `✅ Anuncio enviado en ${targetCh}.`, ephemeral: true });
+    }
+
+    if (cmd === 'oppurge') {
+      const amount = interaction.options.getInteger('amount');
+      if (!interaction.channel || !interaction.channel.isTextBased() || !interaction.channel.bulkDelete) {
+        return interaction.reply({ content: '❌ No puedo borrar mensajes en este canal.', ephemeral: true });
+      }
+      const deleted = await interaction.channel.bulkDelete(amount, true).catch(() => null);
+      return interaction.reply({
+        content: `🧹 Borrados **${deleted ? deleted.size : 0}** mensajes.`,
+        ephemeral: true
+      });
+    }
+
+    if (cmd === 'oplock' || cmd === 'opunlock') {
+      if (!interaction.channel || !interaction.guild || !interaction.channel.permissionOverwrites) {
+        return interaction.reply({ content: '❌ No se puede modificar este canal.', ephemeral: true });
+      }
+      const lockState = cmd === 'oplock';
+      await interaction.channel.permissionOverwrites
+        .edit(interaction.guild.roles.everyone, { SendMessages: lockState ? false : null })
+        .catch(() => null);
+      return interaction.reply({
+        content: lockState ? '🔒 Canal bloqueado para `@everyone`.' : '🔓 Canal desbloqueado para `@everyone`.'
+      });
+    }
+
+    if (cmd === 'opslowmode') {
+      const seconds = interaction.options.getInteger('seconds');
+      if (!interaction.channel || !interaction.channel.setRateLimitPerUser) {
+        return interaction.reply({ content: '❌ No se puede cambiar el slowmode aquí.', ephemeral: true });
+      }
+      await interaction.channel.setRateLimitPerUser(seconds).catch(() => null);
+      return interaction.reply({
+        content: `⏱️ Slowmode configurado en **${seconds}** segundo(s).`,
+        ephemeral: true
+      });
+    }
+
+    if (cmd === 'opgivecoins') {
+      const user = interaction.options.getUser('user');
+      const amount = interaction.options.getInteger('amount');
+      const newBal = addUserBalance(user.id, amount);
+      return interaction.reply({
+        content: `🪙 Balance de **${user.username}** actualizado (${amount >= 0 ? `+${amount}` : amount}). Total: **${newBal.toLocaleString()}**.`,
         ephemeral: true
       });
     }
