@@ -45,6 +45,8 @@ const USER_INSTALL_ALLOWED_COMMANDS = new Set([
   'duel',
   'transfer',
   'poolbet',
+  'loan',
+  'repay',
   'roast',
   'vibecheck',
   '8ball',
@@ -63,13 +65,21 @@ const DAILY_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const DUEL_TIMEOUT_MS = 60 * 1000;
 const POOLBET_DURATION_MS = 60 * 1000;
 
+const LOAN_INTEREST_INTERVAL_MS = 5 * 60 * 1000; // Every 5 minutes
+const LOAN_INTEREST_RATE = 0.05; // +5% every 5 minutes
+const LOAN_DURATION_MS = 60 * 60 * 1000; // 1 hour to repay
+const GAMBLING_BAN_MS = 24 * 60 * 60 * 1000; // 1 day gambling ban on default
+const BLACKLIST_ROLE_NAME = 'black listed from gambling';
+
 function createDefaultState() {
   return {
     grantedUsers: [],
     videoConfigs: {},
     reactionPanels: {},
     autoRoles: {},
-    economy: {}
+    economy: {},
+    loans: {},
+    gamblingBlacklist: {}
   };
 }
 
@@ -83,7 +93,10 @@ function loadState() {
         videoConfigs: raw.videoConfigs && typeof raw.videoConfigs === 'object' ? raw.videoConfigs : {},
         reactionPanels: raw.reactionPanels && typeof raw.reactionPanels === 'object' ? raw.reactionPanels : {},
         autoRoles: raw.autoRoles && typeof raw.autoRoles === 'object' ? raw.autoRoles : {},
-        economy: raw.economy && typeof raw.economy === 'object' ? raw.economy : {}
+        economy: raw.economy && typeof raw.economy === 'object' ? raw.economy : {},
+        loans: raw.loans && typeof raw.loans === 'object' ? raw.loans : {},
+        gamblingBlacklist:
+          raw.gamblingBlacklist && typeof raw.gamblingBlacklist === 'object' ? raw.gamblingBlacklist : {}
       };
     }
   } catch (err) {
@@ -191,7 +204,7 @@ function sleep(ms) {
 }
 
 // ==========================================
-// ECONOMY / GAMBLING HELPERS
+// ECONOMY, LOANS & GAMBLING BLACKLIST HELPERS
 // ==========================================
 function getUserEconomy(userId) {
   if (!persistedState.economy[userId] || typeof persistedState.economy[userId] !== 'object') {
@@ -215,6 +228,140 @@ function addUserBalance(userId, delta) {
   acc.balance = Math.max(0, Math.floor(acc.balance + delta));
   saveState();
   return acc.balance;
+}
+
+async function assignBlacklistRoleInGuilds(userId, reason = 'Unpaid loan after 1 hour') {
+  for (const guild of client.guilds.cache.values()) {
+    try {
+      const me = guild.members.me || (await guild.members.fetchMe().catch(() => null));
+      if (!me || !me.permissions.has(PermissionFlagsBits.ManageRoles)) continue;
+
+      const member = await fetchFreshMember(guild, userId);
+      if (!member) continue;
+
+      let role = guild.roles.cache.find(
+        (r) => String(r.name || '').toLowerCase() === BLACKLIST_ROLE_NAME.toLowerCase()
+      );
+
+      if (!role) {
+        role = await guild.roles
+          .create({
+            name: BLACKLIST_ROLE_NAME,
+            reason: 'Role for users blacklisted from gambling'
+          })
+          .catch(() => null);
+      }
+
+      if (role && me.roles.highest.position > role.position) {
+        await member.roles.add(role, reason).catch(() => {});
+      }
+    } catch {
+      // Ignore per-guild permission errors
+    }
+  }
+}
+
+async function removeBlacklistRoleInGuilds(userId, reason = 'Gambling ban expired') {
+  for (const guild of client.guilds.cache.values()) {
+    try {
+      const me = guild.members.me || (await guild.members.fetchMe().catch(() => null));
+      if (!me || !me.permissions.has(PermissionFlagsBits.ManageRoles)) continue;
+
+      const member = await fetchFreshMember(guild, userId);
+      if (!member) continue;
+
+      const role = guild.roles.cache.find(
+        (r) => String(r.name || '').toLowerCase() === BLACKLIST_ROLE_NAME.toLowerCase()
+      );
+      if (role && member.roles.cache.has(role.id) && me.roles.highest.position > role.position) {
+        await member.roles.remove(role, reason).catch(() => {});
+      }
+    } catch {
+      // Ignore per-guild permission errors
+    }
+  }
+}
+
+function getActiveGamblingBan(userId, now = Date.now()) {
+  const entry = persistedState.gamblingBlacklist[userId];
+  if (!entry || typeof entry.expiresAt !== 'number') return null;
+  if (now >= entry.expiresAt) {
+    delete persistedState.gamblingBlacklist[userId];
+    saveState();
+    removeBlacklistRoleInGuilds(userId).catch(() => {});
+    return null;
+  }
+  return entry;
+}
+
+async function applyGamblingBlacklist(userId, now = Date.now()) {
+  const expiresAt = now + GAMBLING_BAN_MS;
+  persistedState.gamblingBlacklist[userId] = {
+    bannedAt: now,
+    expiresAt
+  };
+  saveState();
+  await assignBlacklistRoleInGuilds(userId, 'Failed to repay loan within 1 hour');
+}
+
+function processLoansTick(now = Date.now()) {
+  let changed = false;
+
+  for (const [userId, loan] of Object.entries(persistedState.loans)) {
+    if (!loan || typeof loan !== 'object') {
+      delete persistedState.loans[userId];
+      changed = true;
+      continue;
+    }
+
+    if (typeof loan.nextInterestAt !== 'number') {
+      loan.nextInterestAt = (loan.createdAt || now) + LOAN_INTEREST_INTERVAL_MS;
+      changed = true;
+    }
+    if (typeof loan.expiresAt !== 'number') {
+      loan.expiresAt = (loan.createdAt || now) + LOAN_DURATION_MS;
+      changed = true;
+    }
+
+    // Check expiration (1 hour)
+    if (now >= loan.expiresAt) {
+      delete persistedState.loans[userId];
+      changed = true;
+      applyGamblingBlacklist(userId, now).catch(() => {});
+      continue;
+    }
+
+    // Apply +5% interest every 5 minutes
+    while (now >= loan.nextInterestAt && loan.nextInterestAt <= loan.expiresAt) {
+      const increased = Math.max(loan.amountOwed + 1, Math.ceil(loan.amountOwed * (1 + LOAN_INTEREST_RATE)));
+      loan.amountOwed = increased;
+      loan.nextInterestAt += LOAN_INTEREST_INTERVAL_MS;
+      changed = true;
+    }
+  }
+
+  // Also clean expired bans
+  for (const [userId, ban] of Object.entries(persistedState.gamblingBlacklist)) {
+    if (!ban || typeof ban.expiresAt !== 'number' || now >= ban.expiresAt) {
+      delete persistedState.gamblingBlacklist[userId];
+      changed = true;
+      removeBlacklistRoleInGuilds(userId).catch(() => {});
+    }
+  }
+
+  if (changed) {
+    saveState();
+  }
+}
+
+let loanWatcherStarted = false;
+function startLoanWatcher() {
+  if (loanWatcherStarted) return;
+  loanWatcherStarted = true;
+  processLoansTick(Date.now());
+  setInterval(() => {
+    processLoansTick(Date.now());
+  }, 10 * 1000);
 }
 
 function buildPoolBetEmbed(pool) {
@@ -281,7 +428,7 @@ async function settlePoolBet(interaction, poolId) {
         content:
           `🪙 Coin landed on **${outcomeLabel}**!\n` +
           `🏆 <@${pool.hostId}> won **+${totalPot.toLocaleString()}** coins against ${losersMentions}!\n` +
-          `• **${interaction.user.username || 'Host'} balance:** **${hostAcc.balance.toLocaleString()}**`,
+          `• **Host balance:** **${hostAcc.balance.toLocaleString()}**`,
         embeds: [],
         components: []
       })
@@ -929,14 +1076,11 @@ const commandBuilders = [
     false
   ),
 
-  // GAMBLING
+  // GAMBLING & LOANS
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('balance')
-      .setDescription('Check your gambling coins')
-      .addUserOption((opt) =>
-        opt.setName('user').setDescription('User to check')
-      ),
+      .setDescription('Check your gambling coins and active loan'),
     USER_INSTALL_ALLOWED_COMMANDS.has('balance')
   ),
 
@@ -1041,6 +1185,26 @@ const commandBuilders = [
     USER_INSTALL_ALLOWED_COMMANDS.has('poolbet')
   ),
 
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('loan')
+      .setDescription('Take a loan (+5% every 5m; unpaid after 1h = gambling ban for 1 day)')
+      .addIntegerOption((opt) =>
+        opt.setName('amount').setDescription('Coins to borrow').setRequired(true).setMinValue(1)
+      ),
+    USER_INSTALL_ALLOWED_COMMANDS.has('loan')
+  ),
+
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('repay')
+      .setDescription('Repay your active loan (full or partial)')
+      .addIntegerOption((opt) =>
+        opt.setName('amount').setDescription('Coins to repay (omit to pay all)').setMinValue(1)
+      ),
+    USER_INSTALL_ALLOWED_COMMANDS.has('repay')
+  ),
+
   // 5 FUN COMMANDS (FOR EVERYONE)
   applyInstallContexts(
     new SlashCommandBuilder()
@@ -1092,7 +1256,7 @@ const commandBuilders = [
     USER_INSTALL_ALLOWED_COMMANDS.has('fortune')
   ),
 
-  // 5 OP COMMANDS
+  // 5 OP COMMANDS + OOCOINADD (RESTRICTED)
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('opannounce')
@@ -1156,6 +1320,19 @@ const commandBuilders = [
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('opgivecoins')
+      .setDescription('[OP] Give or remove gambling coins from a user')
+      .addUserOption((opt) =>
+        opt.setName('user').setDescription('Target user').setRequired(true)
+      )
+      .addIntegerOption((opt) =>
+        opt.setName('amount').setDescription('Amount (negative to remove)').setRequired(true)
+      ),
+    false
+  ),
+
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('oocoinadd')
       .setDescription('[OP] Give or remove gambling coins from a user')
       .addUserOption((opt) =>
         opt.setName('user').setDescription('Target user').setRequired(true)
@@ -1238,6 +1415,7 @@ client.once('ready', async () => {
   const panelsCount = Object.keys(persistedState.reactionPanels || {}).length;
   console.log(`Logged in as ${client.user.tag} | Loaded reaction role panels: ${panelsCount}`);
   startVideoWatcher10s();
+  startLoanWatcher();
 
   const rest = new REST({ version: '10' }).setToken(TOKEN);
   try {
@@ -1324,6 +1502,8 @@ client.on('messageReactionRemove', async (reaction, user) => {
 // INTERACTIONS (SLASH COMMANDS, MODALS, BUTTONS)
 // ==========================================
 client.on('interactionCreate', async (interaction) => {
+  processLoansTick(Date.now());
+
   const botInGuild = Boolean(
     interaction.guild && client.guilds.cache.has(interaction.guild.id)
   );
@@ -1390,13 +1570,34 @@ client.on('interactionCreate', async (interaction) => {
     }
 
     // ==========================================
-    // GAMBLING, DUEL, TRANSFER & POOLBET
+    // GAMBLING, DUEL, TRANSFER, POOLBET & LOANS
     // ==========================================
+    const checkGamblingBan = () => {
+      const ban = getActiveGamblingBan(interaction.user.id, Date.now());
+      if (ban) {
+        const rem = formatTimeAgo(ban.expiresAt - Date.now());
+        return `🚫 You are **black listed from gambling** for failing to repay a loan within 1 hour. Time left: **${rem}**.`;
+      }
+      return null;
+    };
+
     if (cmd === 'balance') {
-      const target = interaction.options.getUser('user') || interaction.user;
-      const acc = getUserEconomy(target.id);
+      const acc = getUserEconomy(interaction.user.id);
+      const activeLoan = persistedState.loans[interaction.user.id];
+      const ban = getActiveGamblingBan(interaction.user.id, Date.now());
+
+      let extra = '';
+      if (activeLoan) {
+        const left = formatTimeAgo(Math.max(1000, activeLoan.expiresAt - Date.now()));
+        extra += `\n🏦 **Active Loan:** **${activeLoan.amountOwed.toLocaleString()}** coins (+5% every 5m, due in **${left}**)`;
+      }
+      if (ban) {
+        const banLeft = formatTimeAgo(Math.max(1000, ban.expiresAt - Date.now()));
+        extra += `\n🚫 **Gambling Ban:** **${BLACKLIST_ROLE_NAME}** (**${banLeft}** left)`;
+      }
+
       return interaction.reply({
-        content: `🪙 **${target.username}** has **${acc.balance.toLocaleString()}** coins.`
+        content: `🪙 **${interaction.user.username}** has **${acc.balance.toLocaleString()}** coins.${extra}`
       });
     }
 
@@ -1418,7 +1619,81 @@ client.on('interactionCreate', async (interaction) => {
       });
     }
 
+    if (cmd === 'loan') {
+      const banMsg = checkGamblingBan();
+      if (banMsg) {
+        return interaction.reply({ content: banMsg, ephemeral: true });
+      }
+
+      if (persistedState.loans[interaction.user.id]) {
+        const existing = persistedState.loans[interaction.user.id];
+        const left = formatTimeAgo(Math.max(1000, existing.expiresAt - Date.now()));
+        return interaction.reply({
+          content: `❌ You already have an active loan of **${existing.amountOwed.toLocaleString()}** coins (due in **${left}**). Repay it first with \`/repay\`.`,
+          ephemeral: true
+        });
+      }
+
+      const amount = interaction.options.getInteger('amount');
+      const now = Date.now();
+      const acc = getUserEconomy(interaction.user.id);
+      acc.balance += amount;
+
+      persistedState.loans[interaction.user.id] = {
+        principal: amount,
+        amountOwed: amount,
+        createdAt: now,
+        nextInterestAt: now + LOAN_INTEREST_INTERVAL_MS,
+        expiresAt: now + LOAN_DURATION_MS
+      };
+      saveState();
+
+      return interaction.reply({
+        content:
+          `🏦 Loan approved for **+${amount.toLocaleString()}** coins! Balance: **${acc.balance.toLocaleString()}**.\n` +
+          `• **Interest:** **+5%** every **5 minutes**\n` +
+          `• **Deadline:** **1 hour** — if unpaid, you get **${BLACKLIST_ROLE_NAME}** and cannot gamble for **1 day**!`
+      });
+    }
+
+    if (cmd === 'repay') {
+      const loan = persistedState.loans[interaction.user.id];
+      if (!loan) {
+        return interaction.reply({ content: 'ℹ️ You do not have an active loan.', ephemeral: true });
+      }
+
+      const acc = getUserEconomy(interaction.user.id);
+      const requested = interaction.options.getInteger('amount');
+      const targetPay = requested ? Math.min(requested, loan.amountOwed) : loan.amountOwed;
+
+      if (targetPay > acc.balance) {
+        return interaction.reply({
+          content: `❌ You only have **${acc.balance.toLocaleString()}** coins (owed: **${loan.amountOwed.toLocaleString()}**).`,
+          ephemeral: true
+        });
+      }
+
+      acc.balance -= targetPay;
+      loan.amountOwed -= targetPay;
+
+      if (loan.amountOwed <= 0) {
+        delete persistedState.loans[interaction.user.id];
+        saveState();
+        return interaction.reply({
+          content: `✅ Loan fully repaid (**-${targetPay.toLocaleString()}** coins)! Remaining balance: **${acc.balance.toLocaleString()}**.`
+        });
+      }
+
+      saveState();
+      return interaction.reply({
+        content: `💳 Repaid **${targetPay.toLocaleString()}** coins. Remaining loan: **${loan.amountOwed.toLocaleString()}** | Balance: **${acc.balance.toLocaleString()}**.`
+      });
+    }
+
     if (cmd === 'coinflip') {
+      const banMsg = checkGamblingBan();
+      if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
+
       const amount = interaction.options.getInteger('amount');
       const side = interaction.options.getString('side');
       const acc = getUserEconomy(interaction.user.id);
@@ -1449,6 +1724,9 @@ client.on('interactionCreate', async (interaction) => {
     }
 
     if (cmd === 'slots') {
+      const banMsg = checkGamblingBan();
+      if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
+
       const amount = interaction.options.getInteger('amount');
       const acc = getUserEconomy(interaction.user.id);
 
@@ -1484,6 +1762,9 @@ client.on('interactionCreate', async (interaction) => {
     }
 
     if (cmd === 'dice') {
+      const banMsg = checkGamblingBan();
+      if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
+
       const amount = interaction.options.getInteger('amount');
       const acc = getUserEconomy(interaction.user.id);
 
@@ -1512,6 +1793,9 @@ client.on('interactionCreate', async (interaction) => {
     }
 
     if (cmd === 'duel') {
+      const banMsg = checkGamblingBan();
+      if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
+
       const opponent = interaction.options.getUser('user');
       const amount = interaction.options.getInteger('amount');
       const sideOpt = interaction.options.getString('side') || (Math.random() < 0.5 ? 'heads' : 'tails');
@@ -1519,6 +1803,13 @@ client.on('interactionCreate', async (interaction) => {
       if (!opponent || opponent.bot || opponent.id === interaction.user.id) {
         return interaction.reply({
           content: '❌ Pick another real user (not yourself or a bot) to bet against.',
+          ephemeral: true
+        });
+      }
+
+      if (getActiveGamblingBan(opponent.id, Date.now())) {
+        return interaction.reply({
+          content: `❌ **${opponent.username}** is currently blacklisted from gambling.`,
           ephemeral: true
         });
       }
@@ -1618,6 +1909,9 @@ client.on('interactionCreate', async (interaction) => {
     }
 
     if (cmd === 'poolbet') {
+      const banMsg = checkGamblingBan();
+      if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
+
       const amount = interaction.options.getInteger('amount');
       const sideOpt = interaction.options.getString('side') || (Math.random() < 0.5 ? 'heads' : 'tails');
       const hostAcc = getUserEconomy(interaction.user.id);
@@ -1762,7 +2056,8 @@ client.on('interactionCreate', async (interaction) => {
       'oplock',
       'opunlock',
       'opslowmode',
-      'opgivecoins'
+      'opgivecoins',
+      'oocoinadd'
     ]);
     if (restrictedCmds.has(cmd) && !canUseRestrictedCommands(actorMember, interaction.user.id, isExternalServer)) {
       return interaction.reply({
@@ -1823,7 +2118,7 @@ client.on('interactionCreate', async (interaction) => {
       });
     }
 
-    if (cmd === 'opgivecoins') {
+    if (cmd === 'opgivecoins' || cmd === 'oocoinadd') {
       const user = interaction.options.getUser('user');
       const amount = interaction.options.getInteger('amount');
       const newBal = addUserBalance(user.id, amount);
@@ -2186,6 +2481,14 @@ client.on('interactionCreate', async (interaction) => {
         return interaction.reply({ content: '❌ This pool bet is already closed.', ephemeral: true });
       }
 
+      const ban = getActiveGamblingBan(interaction.user.id, Date.now());
+      if (ban) {
+        return interaction.reply({
+          content: `🚫 You are blacklisted from gambling (**${formatTimeAgo(ban.expiresAt - Date.now())}** left).`,
+          ephemeral: true
+        });
+      }
+
       if (interaction.user.id === pool.hostId) {
         return interaction.reply({ content: '❌ You are the host of this bet; others click **Join** to bet against you.', ephemeral: true });
       }
@@ -2239,6 +2542,14 @@ client.on('interactionCreate', async (interaction) => {
           content: `❌ <@${duel.opponentId}> declined the **${duel.amount.toLocaleString()}** coin bet from <@${duel.challengerId}>.`,
           embeds: [],
           components: []
+        });
+      }
+
+      const ban = getActiveGamblingBan(interaction.user.id, Date.now());
+      if (ban) {
+        return interaction.reply({
+          content: `🚫 You are blacklisted from gambling (**${formatTimeAgo(ban.expiresAt - Date.now())}** left).`,
+          ephemeral: true
         });
       }
 
