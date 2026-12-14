@@ -83,7 +83,7 @@ function saveState() {
 const grantedCommandUsers = new Set(persistedState.grantedUsers);
 const BOT_OWNER_ID = process.env.BOT_OWNER_ID || null;
 
-// Sesiones temporales para el asistente de /reactionroles y /rredit
+// Sesiones temporales para el asistente de /reaction_roles y /rredit
 // userId -> { mode: 'create'|'edit', guildId, channelId, targetMessageId? }
 const rrWizardSessions = new Map();
 
@@ -414,7 +414,7 @@ function startVideoWatcher10s() {
 }
 
 // ==========================================
-// REACTION ROLES ("🥹 = @OG🥹", "🦊 = @furry🦊")
+// REACTION ROLES ("🎉 = @announcement🎉", "👀 = @sneak peaks👀", "🥹 = @OG🥹")
 // ==========================================
 function getEmojiKey(emoji) {
   const match = String(emoji || '').match(/^<a?:\w+:(\d+)>$/);
@@ -486,12 +486,55 @@ async function parseEmojiRoleLines(guild, rawLines) {
 }
 
 function buildReactionRoleEmbed(title, description, mappings) {
-  const lines = mappings.map((m) => `${m.emoji} ➔ <@&${m.roleId}>`);
+  const lines = mappings.map((m) => `${m.emoji} = <@&${m.roleId}>`);
   return new EmbedBuilder()
     .setTitle(title)
     .setDescription(`${description}\n\n${lines.join('\n')}`)
     .setColor(0x5865f2)
     .setFooter({ text: 'Reacciona abajo para obtener o quitarte el rol' });
+}
+
+function buildReactionRolesModal(mode, defaults = {}) {
+  const modal = new ModalBuilder()
+    .setCustomId('rr_template_modal')
+    .setTitle(mode === 'edit' ? 'Editar Reaction Roles — Template' : 'Reaction Roles — Template');
+
+  const titleInput = new TextInputBuilder()
+    .setCustomId('rr_title')
+    .setLabel('Título')
+    .setStyle(TextInputStyle.Short)
+    .setPlaceholder('Ej. Roles de notificaciones y comunidad')
+    .setValue((defaults.title || '').slice(0, 256))
+    .setRequired(true);
+
+  const descInput = new TextInputBuilder()
+    .setCustomId('rr_description')
+    .setLabel('Descripción')
+    .setStyle(TextInputStyle.Paragraph)
+    .setPlaceholder('Reacciona con el emoji que quieras para obtener o quitar tu rol.')
+    .setValue((defaults.description || '').slice(0, 1000))
+    .setRequired(true);
+
+  const rolesInput = new TextInputBuilder()
+    .setCustomId('rr_pairs')
+    .setLabel('Roles (uno por línea: emoji = @rol)')
+    .setStyle(TextInputStyle.Paragraph)
+    .setPlaceholder('🎉 = @announcement🎉\n👀 = @sneak peaks👀\n🥹 = @OG🥹')
+    .setValue(
+      (
+        defaults.pairsText ||
+        '🎉 = @announcement🎉\n👀 = @sneak peaks👀\n🥹 = @OG🥹'
+      ).slice(0, 4000)
+    )
+    .setRequired(true);
+
+  modal.addComponents(
+    new ActionRowBuilder().addComponents(titleInput),
+    new ActionRowBuilder().addComponents(descInput),
+    new ActionRowBuilder().addComponents(rolesInput)
+  );
+
+  return modal;
 }
 
 // ==========================================
@@ -571,15 +614,15 @@ const commandBuilders = [
 
   applyInstallContexts(
     new SlashCommandBuilder()
-      .setName('reactionroles')
-      .setDescription('Crea un panel de Reaction Roles con múltiples líneas (emoji = @rol)'),
+      .setName('reaction_roles')
+      .setDescription('Crea un panel de Reaction Roles con template (título, descripción, roles)'),
     false
   ),
 
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('rredit')
-      .setDescription('Edita un panel de Reaction Roles existente con múltiples líneas (emoji = @rol)')
+      .setDescription('Edita un panel de Reaction Roles existente con template (emoji = @rol)')
       .addStringOption((opt) =>
         opt
           .setName('message_id')
@@ -813,7 +856,7 @@ client.on('interactionCreate', async (interaction) => {
       'dm',
       'tungtungmute',
       'videoannouncementsconfig',
-      'reactionroles',
+      'reaction_roles',
       'rredit'
     ]);
     if (restrictedCmds.has(cmd) && !canUseRestrictedCommands(actorMember, interaction.user.id, isExternalServer)) {
@@ -823,44 +866,14 @@ client.on('interactionCreate', async (interaction) => {
       });
     }
 
-    if (cmd === 'reactionroles') {
+    if (cmd === 'reaction_roles') {
       rrWizardSessions.set(interaction.user.id, {
         mode: 'create',
         guildId: interaction.guild.id,
         channelId: interaction.channel.id
       });
 
-      const modal = new ModalBuilder()
-        .setCustomId('rr_template_modal')
-        .setTitle('Reaction Roles — Template');
-
-      const titleInput = new TextInputBuilder()
-        .setCustomId('rr_title')
-        .setLabel('1. Escribe el título')
-        .setStyle(TextInputStyle.Short)
-        .setPlaceholder('Ej. Elige tus roles')
-        .setRequired(true);
-
-      const descInput = new TextInputBuilder()
-        .setCustomId('rr_description')
-        .setLabel('2. Escribe la descripción')
-        .setStyle(TextInputStyle.Short)
-        .setPlaceholder('Reacciona con el emoji para obtener el rol.')
-        .setRequired(true);
-
-      const pairsInput = new TextInputBuilder()
-        .setCustomId('rr_pairs')
-        .setLabel('3. Emojis y roles (uno por línea: emoji = @rol)')
-        .setStyle(TextInputStyle.Paragraph)
-        .setValue('🥹 = @OG🥹\n🦊 = @furry🦊')
-        .setRequired(true);
-
-      modal.addComponents(
-        new ActionRowBuilder().addComponents(titleInput),
-        new ActionRowBuilder().addComponents(descInput),
-        new ActionRowBuilder().addComponents(pairsInput)
-      );
-
+      const modal = buildReactionRolesModal('create');
       return interaction.showModal(modal);
     }
 
@@ -886,36 +899,11 @@ client.on('interactionCreate', async (interaction) => {
         .map((m) => `${m.emoji} = <@&${m.roleId}>`)
         .join('\n');
 
-      const modal = new ModalBuilder()
-        .setCustomId('rr_template_modal')
-        .setTitle('Editar Reaction Roles — Template');
-
-      const titleInput = new TextInputBuilder()
-        .setCustomId('rr_title')
-        .setLabel('1. Escribe el título')
-        .setStyle(TextInputStyle.Short)
-        .setValue(existing.title.slice(0, 256))
-        .setRequired(true);
-
-      const descInput = new TextInputBuilder()
-        .setCustomId('rr_description')
-        .setLabel('2. Escribe la descripción')
-        .setStyle(TextInputStyle.Short)
-        .setValue(existing.description.slice(0, 100))
-        .setRequired(true);
-
-      const pairsInput = new TextInputBuilder()
-        .setCustomId('rr_pairs')
-        .setLabel('3. Emojis y roles (uno por línea: emoji = @rol)')
-        .setStyle(TextInputStyle.Paragraph)
-        .setValue(existingPairsText.slice(0, 4000))
-        .setRequired(true);
-
-      modal.addComponents(
-        new ActionRowBuilder().addComponents(titleInput),
-        new ActionRowBuilder().addComponents(descInput),
-        new ActionRowBuilder().addComponents(pairsInput)
-      );
+      const modal = buildReactionRolesModal('edit', {
+        title: existing.title,
+        description: existing.description,
+        pairsText: existingPairsText
+      });
 
       return interaction.showModal(modal);
     }
@@ -962,7 +950,6 @@ client.on('interactionCreate', async (interaction) => {
         return;
       }
 
-      // Modo User Install (fuera del server): agrupa el conteo para evitar frenarse en "3..."
       await interaction.reply({ content: '☢️ **TACTICAL NUKE SEQUENCE INITIATED**' });
 
       await sleep(2000);
@@ -1086,7 +1073,7 @@ client.on('interactionCreate', async (interaction) => {
 
       const session = rrWizardSessions.get(interaction.user.id);
       if (!session || !interaction.guild) {
-        return interaction.editReply({ content: '❌ Sesión expirada. Vuelve a ejecutar `/reactionroles`.' });
+        return interaction.editReply({ content: '❌ Sesión expirada. Vuelve a ejecutar `/reaction_roles`.' });
       }
 
       const title = interaction.fields.getTextInputValue('rr_title').trim();
@@ -1099,7 +1086,7 @@ client.on('interactionCreate', async (interaction) => {
         return interaction.editReply({
           content:
             `❌ No pude leer ningún par válido.\nUsa una línea por rol así:\n` +
-            `\`🥹 = @OG🥹\`\n\`🦊 = @furry🦊\`\n\n` +
+            `\`🎉 = @announcement🎉\`\n\`👀 = @sneak peaks👀\`\n\`🥹 = @OG🥹\`\n\n` +
             (errors.length ? `Detalles:\n${errors.join('\n')}` : '')
         });
       }
@@ -1133,7 +1120,7 @@ client.on('interactionCreate', async (interaction) => {
 
         return interaction.editReply({
           content:
-            `✅ Panel creado con **${mappings.length}** rol(es). ID del mensaje: \`${panelMsg.id}\`` +
+            `✅ Panel creado con **${mappings.length}** rol(es) (no necesitaste ID).` +
             (errors.length ? `\n⚠️ Líneas omitidas:\n${errors.join('\n')}` : '')
         });
       }
@@ -1166,7 +1153,7 @@ client.on('interactionCreate', async (interaction) => {
 
         return interaction.editReply({
           content:
-            `✅ Panel \`${panelMsg.id}\` actualizado con **${mappings.length}** rol(es).` +
+            `✅ Panel actualizado con **${mappings.length}** rol(es).` +
             (errors.length ? `\n⚠️ Líneas omitidas:\n${errors.join('\n')}` : '')
         });
       }
