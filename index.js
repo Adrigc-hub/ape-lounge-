@@ -48,7 +48,8 @@ function createDefaultState() {
   return {
     grantedUsers: [],
     videoConfigs: {},
-    reactionPanels: {}
+    reactionPanels: {},
+    autoRoles: {}
   };
 }
 
@@ -60,7 +61,8 @@ function loadState() {
       return {
         grantedUsers: Array.isArray(raw.grantedUsers) ? raw.grantedUsers : [],
         videoConfigs: raw.videoConfigs && typeof raw.videoConfigs === 'object' ? raw.videoConfigs : {},
-        reactionPanels: raw.reactionPanels && typeof raw.reactionPanels === 'object' ? raw.reactionPanels : {}
+        reactionPanels: raw.reactionPanels && typeof raw.reactionPanels === 'object' ? raw.reactionPanels : {},
+        autoRoles: raw.autoRoles && typeof raw.autoRoles === 'object' ? raw.autoRoles : {}
       };
     }
   } catch (err) {
@@ -634,6 +636,25 @@ const commandBuilders = [
 
   applyInstallContexts(
     new SlashCommandBuilder()
+      .setName('instaroleadd')
+      .setDescription('Configura el rol que se añade automáticamente cuando alguien se une al server')
+      .addRoleOption((opt) =>
+        opt
+          .setName('role')
+          .setDescription('Rol a dar automáticamente al entrar')
+          .setRequired(false)
+      )
+      .addBooleanOption((opt) =>
+        opt
+          .setName('clear')
+          .setDescription('Pon True para quitar el auto-rol configurado')
+          .setRequired(false)
+      ),
+    false
+  ),
+
+  applyInstallContexts(
+    new SlashCommandBuilder()
       .setName('videoannouncementsconfig')
       .setDescription('Configura canal de anuncios y enlaces de YouTube (revisa cada 10s sin repetir)')
       .addChannelOption((opt) =>
@@ -718,7 +739,8 @@ const client = new Client({
 });
 
 client.once('ready', async () => {
-  console.log(`Logged in as ${client.user.tag}`);
+  const panelsCount = Object.keys(persistedState.reactionPanels || {}).length;
+  console.log(`Logged in as ${client.user.tag} | Panels cargados desde bot_data.json: ${panelsCount}`);
   startVideoWatcher10s();
 
   const rest = new REST({ version: '10' }).setToken(TOKEN);
@@ -733,6 +755,22 @@ client.once('ready', async () => {
   } catch (err) {
     console.error('Error registering commands:', err);
   }
+});
+
+// ==========================================
+// AUTO-ROL AL UNIRSE AL SERVIDOR (/instaroleadd)
+// ==========================================
+client.on('guildMemberAdd', async (member) => {
+  if (!member || !member.guild) return;
+  const roleId = persistedState.autoRoles[member.guild.id];
+  if (!roleId) return;
+
+  const role =
+    member.guild.roles.cache.get(roleId) ||
+    (await member.guild.roles.fetch(roleId).catch(() => null));
+  if (!role) return;
+
+  await member.roles.add(role, 'Auto-rol configurado con /instaroleadd').catch(() => {});
 });
 
 // ==========================================
@@ -857,11 +895,44 @@ client.on('interactionCreate', async (interaction) => {
       'tungtungmute',
       'videoannouncementsconfig',
       'reaction_roles',
-      'rredit'
+      'rredit',
+      'instaroleadd'
     ]);
     if (restrictedCmds.has(cmd) && !canUseRestrictedCommands(actorMember, interaction.user.id, isExternalServer)) {
       return interaction.reply({
         content: '🚫 You do not have permission to use restricted commands.',
+        ephemeral: true
+      });
+    }
+
+    if (cmd === 'instaroleadd') {
+      const clearOpt = interaction.options.getBoolean('clear') || false;
+      const roleOpt = interaction.options.getRole('role');
+
+      if (clearOpt) {
+        delete persistedState.autoRoles[interaction.guild.id];
+        saveState();
+        return interaction.reply({
+          content: '🗑️ Auto-rol desactivado para este servidor.',
+          ephemeral: true
+        });
+      }
+
+      if (!roleOpt) {
+        const currentRoleId = persistedState.autoRoles[interaction.guild.id];
+        return interaction.reply({
+          content: currentRoleId
+            ? `ℹ️ Auto-rol actual al unirse: <@&${currentRoleId}>. Usa \`role:@rol\` para cambiarlo o \`clear:True\` para quitarlo.`
+            : 'ℹ️ No hay ningún auto-rol configurado. Usa `/instaroleadd role:@rol` para configurarlo.',
+          ephemeral: true
+        });
+      }
+
+      persistedState.autoRoles[interaction.guild.id] = roleOpt.id;
+      saveState();
+
+      return interaction.reply({
+        content: `✅ Listo: cuando alguien se una al servidor se le añadirá automáticamente el rol ${roleOpt}.`,
         ephemeral: true
       });
     }
@@ -1120,7 +1191,7 @@ client.on('interactionCreate', async (interaction) => {
 
         return interaction.editReply({
           content:
-            `✅ Panel creado con **${mappings.length}** rol(es) (no necesitaste ID).` +
+            `✅ Panel creado con **${mappings.length}** rol(es) (guardado en \`bot_data.json\` para no tener que rehacerlo al actualizar).` +
             (errors.length ? `\n⚠️ Líneas omitidas:\n${errors.join('\n')}` : '')
         });
       }
