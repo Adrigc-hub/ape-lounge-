@@ -22,15 +22,15 @@ const {
 
 const TOKEN = process.env.TOKEN;
 const CLIENT_ID = process.env.CLIENT_ID;
-const GUILD_ID = process.env.GUILD_ID; // Déjalo vacío para registro global (User Install + Guild Install)
+const GUILD_ID = process.env.GUILD_ID; // Leave empty for global registration (Guild Install + User Install)
 
 if (!TOKEN || !CLIENT_ID) {
-  console.error('Faltan TOKEN o CLIENT_ID en las variables de entorno.');
+  console.error('Missing TOKEN or CLIENT_ID in environment variables.');
   process.exit(1);
 }
 
 // ==========================================
-// COMANDOS HABILITADOS PARA USER INSTALL (SERVIDORES DONDE NO ESTÁ EL BOT)
+// COMMANDS ALLOWED FOR USER INSTALL (SERVERS WHERE THE BOT IS NOT IN)
 // ==========================================
 const USER_INSTALL_ALLOWED_COMMANDS = new Set([
   'a',
@@ -42,6 +42,8 @@ const USER_INSTALL_ALLOWED_COMMANDS = new Set([
   'coinflip',
   'slots',
   'dice',
+  'duel',
+  'transfer',
   'roast',
   'vibecheck',
   '8ball',
@@ -50,13 +52,14 @@ const USER_INSTALL_ALLOWED_COMMANDS = new Set([
 ]);
 
 // ==========================================
-// PERSISTENCIA EN DISCO (bot_data.json)
+// DISK PERSISTENCE (bot_data.json)
 // ==========================================
 const DATA_FILE = path.join(__dirname, 'bot_data.json');
 const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
 const STARTING_BALANCE = 1000;
 const DAILY_REWARD = 500;
 const DAILY_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const DUEL_TIMEOUT_MS = 60 * 1000;
 
 function createDefaultState() {
   return {
@@ -82,7 +85,7 @@ function loadState() {
       };
     }
   } catch (err) {
-    console.error('Error cargando bot_data.json:', err);
+    console.error('Error loading bot_data.json:', err);
   }
   return createDefaultState();
 }
@@ -94,22 +97,25 @@ function saveState() {
     const serialized = JSON.stringify(persistedState, null, 2);
     fs.writeFileSync(DATA_FILE, serialized, 'utf8');
   } catch (err) {
-    console.error('Error guardando bot_data.json:', err);
+    console.error('Error saving bot_data.json:', err);
   }
 }
 
 const grantedCommandUsers = new Set(persistedState.grantedUsers);
 const BOT_OWNER_ID = process.env.BOT_OWNER_ID || null;
 
-// Sesiones temporales para el asistente de /reaction_roles y /rredit
+// Temporary sessions for /reaction_roles and /rredit
 const rrWizardSessions = new Map();
 
-// Almacén de mensajes eliminados para /snipe (últimas 5 horas)
+// Active 1v1 bets: duelId -> { challengerId, opponentId, amount, challengerPick, expiresAt }
+const activeDuels = new Map();
+
+// Deleted message store for /snipe (past 5 hours)
 // channelId -> Array<{ authorTag, authorId, content, attachments, deletedAt, messageId }>
 const snipeStore = new Map();
 
 // ==========================================
-// ROLES Y PERMISOS DE CONTROL
+// ROLES & CONTROL PERMISSIONS
 // ==========================================
 const ALLOWED_STAFF_ROLES = [
   'co owner',
@@ -180,7 +186,7 @@ function sleep(ms) {
 }
 
 // ==========================================
-// ECONOMÍA / GAMBLING HELPERS
+// ECONOMY / GAMBLING HELPERS
 // ==========================================
 function getUserEconomy(userId) {
   if (!persistedState.economy[userId] || typeof persistedState.economy[userId] !== 'object') {
@@ -207,7 +213,7 @@ function addUserBalance(userId, delta) {
 }
 
 // ==========================================
-// SNIPE HELPERS (5 HORAS)
+// SNIPE HELPERS (5 HOURS)
 // ==========================================
 function pruneExpiredSnipes(channelId, now = Date.now()) {
   const list = snipeStore.get(channelId);
@@ -237,10 +243,10 @@ function recordSnipedMessage(msg, now = Date.now()) {
   const existing = pruneExpiredSnipes(msg.channelId, now);
   existing.unshift({
     messageId: msg.id,
-    authorTag: msg.author ? (msg.author.globalName || msg.author.username) : 'Usuario desconocido',
+    authorTag: msg.author ? (msg.author.globalName || msg.author.username) : 'Unknown User',
     authorId: msg.author ? msg.author.id : null,
     authorAvatar: msg.author ? msg.author.displayAvatarURL() : null,
-    content: content || '[Sin texto, solo archivo/imagen]',
+    content: content || '[No text, attachment only]',
     attachments,
     deletedAt: now
   });
@@ -259,7 +265,7 @@ function formatTimeAgo(msAgo) {
 }
 
 // ==========================================
-// YOUTUBE MONITOR (CADA 10s, SIN REPETIR VIDEOS)
+// YOUTUBE MONITOR (EVERY 10s, NO DUPLICATES)
 // ==========================================
 function getGuildVideoConfig(guildId) {
   if (!persistedState.videoConfigs[guildId]) {
@@ -364,19 +370,19 @@ async function fetchYouTubeFeedEntries(channelId) {
 
 async function addYouTubeLinkToGuild(guildId, rawUrl) {
   const normalized = normalizeYouTubeUrl(rawUrl);
-  if (!normalized) return { ok: false, error: 'Enlace inválido.' };
+  if (!normalized) return { ok: false, error: 'Invalid link.' };
 
   const cfg = getGuildVideoConfig(guildId);
   const exists = cfg.channels.some((c) => c.url.toLowerCase() === normalized.toLowerCase());
   if (exists) {
-    return { ok: false, error: 'Ese enlace ya está en la lista.' };
+    return { ok: false, error: 'That link is already in the list.' };
   }
 
   const channelId = await resolveYouTubeChannelId(normalized);
   if (!channelId) {
     return {
       ok: false,
-      error: 'No pude obtener el ID del canal de YouTube. Usa un enlace como `https://www.youtube.com/@canal`.'
+      error: 'Could not find the YouTube channel ID. Use a link like `https://www.youtube.com/@channel`.'
     };
   }
 
@@ -398,24 +404,24 @@ function buildVideoConfigUI(guildId) {
   const cfg = getGuildVideoConfig(guildId);
   const linksText = cfg.channels.length
     ? cfg.channels.map((c, idx) => `${idx + 1}. ${c.url}`).join('\n')
-    : 'Ningún enlace agregado todavía.';
+    : 'No links added yet.';
 
   const embed = new EmbedBuilder()
-    .setTitle('📺 Configuración de Anuncios de YouTube')
+    .setTitle('📺 YouTube Announcements Config')
     .setColor(0xff0000)
     .addFields(
       {
-        name: 'Canal de anuncios',
-        value: cfg.announcementChannelId ? `<#${cfg.announcementChannelId}>` : 'No seleccionado',
+        name: 'Announcement Channel',
+        value: cfg.announcementChannelId ? `<#${cfg.announcementChannelId}>` : 'Not selected',
         inline: false
       },
       {
-        name: `Canales monitoreados (cada 10s, solo videos nuevos) — ${cfg.channels.length}`,
+        name: `Monitored Channels (every 10s, new videos only) — ${cfg.channels.length}`,
         value: linksText.slice(0, 1024),
         inline: false
       }
     )
-    .setFooter({ text: 'Usa "+add" para agregar más enlaces de YouTube' });
+    .setFooter({ text: 'Use "+add" to add more YouTube links' });
 
   const row = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
@@ -482,28 +488,28 @@ function startVideoWatcher10s() {
               saveState();
 
               const embed = new EmbedBuilder()
-                .setTitle(`🎬 ¡Nuevo video de ${video.author}!`)
-                .setDescription(`**${video.title}**\n\n👉 [Ver video en YouTube](${video.url})`)
+                .setTitle(`🎬 New video from ${video.author}!`)
+                .setDescription(`**${video.title}**\n\n👉 [Watch on YouTube](${video.url})`)
                 .setColor(0xff0000)
                 .setTimestamp();
 
               const linkRow = new ActionRowBuilder().addComponents(
                 new ButtonBuilder()
-                  .setLabel('Ir al video')
+                  .setLabel('Watch Video')
                   .setStyle(ButtonStyle.Link)
                   .setURL(video.url)
               );
 
               await targetChannel
                 .send({
-                  content: `🔔 Nuevo video publicado: ${video.url}`,
+                  content: `🔔 New video uploaded: ${video.url}`,
                   embeds: [embed],
                   components: [linkRow]
                 })
                 .catch(() => {});
             }
           } catch {
-            // Ignora fallos temporales de red
+            // Ignore temporary network errors
           }
         }
       }
@@ -557,7 +563,7 @@ async function parseEmojiRoleLines(guild, rawLines) {
     const line = lines[i];
     const eqIndex = line.indexOf('=');
     if (eqIndex === -1) {
-      errors.push(`Línea ${i + 1}: falta \`=\` (usa \`emoji = @rol\`).`);
+      errors.push(`Line ${i + 1}: missing \`=\` (use \`emoji = @role\`).`);
       continue;
     }
 
@@ -565,13 +571,13 @@ async function parseEmojiRoleLines(guild, rawLines) {
     const roleRaw = line.slice(eqIndex + 1).trim();
 
     if (!emoji || !roleRaw) {
-      errors.push(`Línea ${i + 1}: falta el emoji o el rol.`);
+      errors.push(`Line ${i + 1}: missing emoji or role.`);
       continue;
     }
 
     const role = resolveGuildRole(guild, roleRaw);
     if (!role) {
-      errors.push(`Línea ${i + 1}: no encontré el rol \`${roleRaw}\`.`);
+      errors.push(`Line ${i + 1}: could not find role \`${roleRaw}\`.`);
       continue;
     }
 
@@ -591,33 +597,33 @@ function buildReactionRoleEmbed(title, description, mappings) {
     .setTitle(title)
     .setDescription(`${description}\n\n${lines.join('\n')}`)
     .setColor(0x5865f2)
-    .setFooter({ text: 'Reacciona abajo para obtener o quitarte el rol' });
+    .setFooter({ text: 'React below to toggle your role' });
 }
 
 function buildReactionRolesModal(mode, defaults = {}) {
   const modal = new ModalBuilder()
     .setCustomId('rr_template_modal')
-    .setTitle(mode === 'edit' ? 'Editar Reaction Roles — Template' : 'Reaction Roles — Template');
+    .setTitle(mode === 'edit' ? 'Edit Reaction Roles — Template' : 'Reaction Roles — Template');
 
   const titleInput = new TextInputBuilder()
     .setCustomId('rr_title')
-    .setLabel('Título')
+    .setLabel('Title')
     .setStyle(TextInputStyle.Short)
-    .setPlaceholder('Ej. Roles de notificaciones y comunidad')
+    .setPlaceholder('e.g. Community & Notification Roles')
     .setValue((defaults.title || '').slice(0, 256))
     .setRequired(true);
 
   const descInput = new TextInputBuilder()
     .setCustomId('rr_description')
-    .setLabel('Descripción')
+    .setLabel('Description')
     .setStyle(TextInputStyle.Paragraph)
-    .setPlaceholder('Reacciona con el emoji que quieras para obtener o quitar tu rol.')
+    .setPlaceholder('React with an emoji below to add or remove your role.')
     .setValue((defaults.description || '').slice(0, 1000))
     .setRequired(true);
 
   const rolesInput = new TextInputBuilder()
     .setCustomId('rr_pairs')
-    .setLabel('Roles (uno por línea: emoji = @rol)')
+    .setLabel('Roles (one per line: emoji = @role)')
     .setStyle(TextInputStyle.Paragraph)
     .setPlaceholder('🎉 = @announcement🎉\n👀 = @sneak peaks👀\n🥹 = @OG🥹')
     .setValue(
@@ -638,7 +644,7 @@ function buildReactionRolesModal(mode, defaults = {}) {
 }
 
 // ==========================================
-// FORTNITE THE END (1,000+ EMOJIS EN INGLÉS) & TUNGTUNG
+// FORTNITE THE END (1,000+ EMOJIS) & TUNGTUNG
 // ==========================================
 function emojiGrid(rows, cols, palette) {
   const lines = [];
@@ -684,40 +690,40 @@ const TUNGTUNG_VARIATIONS = [
 ];
 
 // ==========================================
-// FRASES DIVERTIDAS
+// FUN COMMAND LINES
 // ==========================================
 const ROAST_LINES = [
-  'tiene el WiFi de una papa conectada a un microondas.',
-  'es tan lento cargando que hasta el ping le dice "tú tranqui".',
-  'le habla al micrófono apagado como si el chat lo escuchara.',
-  'tiene más lag que un servidor de 2012 en hora pico.',
-  'siempre dice "ya voy" y aparece tres días después.'
+  'has Wi-Fi powered by a potato plugged into a toaster.',
+  'loads so slowly even the ping tells them to take their time.',
+  'talks into a muted mic like the chat can hear every word.',
+  'has more lag than a 2012 server at peak hours.',
+  'says "brb" and comes back three days later.'
 ];
 
 const VIBE_VERDICTS = [
-  'Vibe legendaria de main character.',
-  'Vibe tranquila de tomar café sin mirar el reloj.',
-  'Vibe caótica pero con estilo.',
-  'Vibe de modo ahorro de batería.',
-  'Vibe de entrar a un call y no decir nada por 20 minutos.'
+  'Legendary main-character vibe.',
+  'Chill coffee-without-checking-the-clock vibe.',
+  'Chaotic but stylish vibe.',
+  'Low-power battery-saver vibe.',
+  'Joining a voice call and staying silent for 20 minutes vibe.'
 ];
 
 const EIGHT_BALL_ANSWERS = [
-  'Sí, sin dudarlo.',
-  'Probablemente sí, pero no hoy.',
-  'Pregunta de nuevo después de comer algo.',
-  'Ni en tus mejores sueños.',
-  'Las estrellas dicen que sí.',
-  'Muy dudoso, mejor ten plan B.',
-  '100% confirmado por el consejo.'
+  'Yes, without a doubt.',
+  'Probably yes, but not today.',
+  'Ask again after grabbing a snack.',
+  'Not even in your wildest dreams.',
+  'The stars say yes.',
+  'Very doubtful, keep a backup plan.',
+  '100% confirmed by the council.'
 ];
 
 const FORTUNE_LINES = [
-  'Hoy te va a salir una racha buena si no apuestas todo de golpe.',
-  'Alguien va a borrar un mensaje y tú vas a usar `/snipe`.',
-  'Una idea rápida hoy se vuelve tu próximo proyecto favorito.',
-  'No confíes en el 1% de batería; carga el celular.',
-  'Hoy cae un buen momento para reírte en el chat.'
+  'A good streak is coming if you do not go all-in at once.',
+  'Someone will delete a message soon and you will use `/snipe`.',
+  'A quick idea today becomes your next favorite project.',
+  'Do not trust 1% battery; plug in your phone.',
+  'A great laugh in chat is headed your way today.'
 ];
 
 // ==========================================
@@ -745,25 +751,25 @@ const commandBuilders = [
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('a')
-      .setDescription('Responde a'),
+      .setDescription('Replies with a'),
     USER_INSTALL_ALLOWED_COMMANDS.has('a')
   ),
 
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('reaction_roles')
-      .setDescription('Crea un panel de Reaction Roles con template (título, descripción, roles)'),
+      .setDescription('Create a Reaction Roles panel using a template (title, description, roles)'),
     false
   ),
 
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('rredit')
-      .setDescription('Edita un panel de Reaction Roles existente con template (emoji = @rol)')
+      .setDescription('Edit an existing Reaction Roles panel using a template (emoji = @role)')
       .addStringOption((opt) =>
         opt
           .setName('message_id')
-          .setDescription('ID del mensaje del panel de Reaction Roles a editar')
+          .setDescription('Message ID of the Reaction Roles panel to edit')
           .setRequired(true)
       ),
     false
@@ -772,17 +778,17 @@ const commandBuilders = [
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('instaroleadd')
-      .setDescription('Configura el rol que se añade automáticamente cuando alguien se une al server')
+      .setDescription('Set the role automatically added when someone joins the server')
       .addRoleOption((opt) =>
         opt
           .setName('role')
-          .setDescription('Rol a dar automáticamente al entrar')
+          .setDescription('Role to grant automatically on join')
           .setRequired(false)
       )
       .addBooleanOption((opt) =>
         opt
           .setName('clear')
-          .setDescription('Pon True para quitar el auto-rol configurado')
+          .setDescription('Set to True to clear the configured auto-role')
           .setRequired(false)
       ),
     false
@@ -791,32 +797,32 @@ const commandBuilders = [
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('videoannouncementsconfig')
-      .setDescription('Configura canal de anuncios y enlaces de YouTube (revisa cada 10s sin repetir)')
+      .setDescription('Configure announcement channel and YouTube links (checks every 10s, no duplicates)')
       .addChannelOption((opt) =>
         opt
           .setName('channel')
-          .setDescription('Canal donde se anunciarán los videos nuevos')
+          .setDescription('Channel where new videos will be announced')
           .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
           .setRequired(true)
       )
       .addStringOption((opt) =>
         opt
           .setName('youtube_url')
-          .setDescription('Enlace del canal de YouTube (ej. https://www.youtube.com/@canal)')
+          .setDescription('YouTube channel URL (e.g. https://www.youtube.com/@channel)')
           .setRequired(true)
       ),
     false
   ),
 
-  // SNIPE (ÚLTIMAS 5 HORAS)
+  // SNIPE (LAST 5 HOURS)
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('snipe')
-      .setDescription('Revisa los mensajes eliminados en este canal durante las últimas 5 horas')
+      .setDescription('Check deleted messages in this channel from the past 5 hours')
       .addIntegerOption((opt) =>
         opt
-          .setName('cantidad')
-          .setDescription('Cuántos mensajes borrados mostrar (1 a 10, por defecto 1)')
+          .setName('amount')
+          .setDescription('How many deleted messages to show (1 to 10, default 1)')
           .setMinValue(1)
           .setMaxValue(10)
       ),
@@ -827,9 +833,9 @@ const commandBuilders = [
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('balance')
-      .setDescription('Revisa tus fichas de gambling')
+      .setDescription('Check your gambling coins')
       .addUserOption((opt) =>
-        opt.setName('user').setDescription('Usuario a consultar')
+        opt.setName('user').setDescription('User to check')
       ),
     USER_INSTALL_ALLOWED_COMMANDS.has('balance')
   ),
@@ -837,25 +843,25 @@ const commandBuilders = [
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('daily')
-      .setDescription('Reclama tus fichas diarias de gambling'),
+      .setDescription('Claim your daily gambling coins'),
     USER_INSTALL_ALLOWED_COMMANDS.has('daily')
   ),
 
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('coinflip')
-      .setDescription('Apuesta fichas a cara o cruz (2x)')
+      .setDescription('Bet coins on heads or tails (2x)')
       .addIntegerOption((opt) =>
-        opt.setName('amount').setDescription('Cantidad a apostar').setRequired(true).setMinValue(1)
+        opt.setName('amount').setDescription('Amount to bet').setRequired(true).setMinValue(1)
       )
       .addStringOption((opt) =>
         opt
           .setName('side')
-          .setDescription('Elige cara o cruz')
+          .setDescription('Choose heads or tails')
           .setRequired(true)
           .addChoices(
-            { name: 'Cara (heads)', value: 'heads' },
-            { name: 'Cruz (tails)', value: 'tails' }
+            { name: 'Heads', value: 'heads' },
+            { name: 'Tails', value: 'tails' }
           )
       ),
     USER_INSTALL_ALLOWED_COMMANDS.has('coinflip')
@@ -864,9 +870,9 @@ const commandBuilders = [
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('slots')
-      .setDescription('Juega a la máquina tragamonedas y apuesta fichas')
+      .setDescription('Play the slot machine and bet coins')
       .addIntegerOption((opt) =>
-        opt.setName('amount').setDescription('Cantidad a apostar').setRequired(true).setMinValue(1)
+        opt.setName('amount').setDescription('Amount to bet').setRequired(true).setMinValue(1)
       ),
     USER_INSTALL_ALLOWED_COMMANDS.has('slots')
   ),
@@ -874,20 +880,55 @@ const commandBuilders = [
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('dice')
-      .setDescription('Tira un dado y apuesta fichas (sacando 4, 5 o 6 ganas)')
+      .setDescription('Roll a die and bet coins (roll 4, 5, or 6 to win)')
       .addIntegerOption((opt) =>
-        opt.setName('amount').setDescription('Cantidad a apostar').setRequired(true).setMinValue(1)
+        opt.setName('amount').setDescription('Amount to bet').setRequired(true).setMinValue(1)
       ),
     USER_INSTALL_ALLOWED_COMMANDS.has('dice')
   ),
 
-  // 5 COMANDOS DIVERTIDOS (PARA TODOS)
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('duel')
+      .setDescription('Challenge another user to a 1v1 coin bet')
+      .addUserOption((opt) =>
+        opt.setName('user').setDescription('User to bet against').setRequired(true)
+      )
+      .addIntegerOption((opt) =>
+        opt.setName('amount').setDescription('Coins each player bets').setRequired(true).setMinValue(1)
+      )
+      .addStringOption((opt) =>
+        opt
+          .setName('side')
+          .setDescription('Your coin side (optional)')
+          .addChoices(
+            { name: 'Heads', value: 'heads' },
+            { name: 'Tails', value: 'tails' }
+          )
+      ),
+    USER_INSTALL_ALLOWED_COMMANDS.has('duel')
+  ),
+
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('transfer')
+      .setDescription('Transfer coins from your balance to another user')
+      .addUserOption((opt) =>
+        opt.setName('user').setDescription('User to receive coins').setRequired(true)
+      )
+      .addIntegerOption((opt) =>
+        opt.setName('amount').setDescription('Coins to send').setRequired(true).setMinValue(1)
+      ),
+    USER_INSTALL_ALLOWED_COMMANDS.has('transfer')
+  ),
+
+  // 5 FUN COMMANDS (FOR EVERYONE)
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('roast')
-      .setDescription('Lanza un roast divertido a ti o a alguien')
+      .setDescription('Send a fun roast to yourself or someone else')
       .addUserOption((opt) =>
-        opt.setName('user').setDescription('A quién quieres rostizar')
+        opt.setName('user').setDescription('Target user')
       ),
     USER_INSTALL_ALLOWED_COMMANDS.has('roast')
   ),
@@ -895,9 +936,9 @@ const commandBuilders = [
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('vibecheck')
-      .setDescription('Revisa el vibe de alguien o tuyo')
+      .setDescription('Check your vibe or another user\'s vibe')
       .addUserOption((opt) =>
-        opt.setName('user').setDescription('Usuario a revisar')
+        opt.setName('user').setDescription('User to check')
       ),
     USER_INSTALL_ALLOWED_COMMANDS.has('vibecheck')
   ),
@@ -905,9 +946,9 @@ const commandBuilders = [
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('8ball')
-      .setDescription('Hazle una pregunta a la bola mágica')
+      .setDescription('Ask the magic 8-ball a question')
       .addStringOption((opt) =>
-        opt.setName('question').setDescription('Tu pregunta').setRequired(true)
+        opt.setName('question').setDescription('Your question').setRequired(true)
       ),
     USER_INSTALL_ALLOWED_COMMANDS.has('8ball')
   ),
@@ -915,12 +956,12 @@ const commandBuilders = [
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('ship')
-      .setDescription('Mide el porcentaje de ship entre dos personas o cosas')
+      .setDescription('Calculate ship compatibility between two people or things')
       .addStringOption((opt) =>
-        opt.setName('first').setDescription('Primer nombre o @usuario').setRequired(true)
+        opt.setName('first').setDescription('First name or @user').setRequired(true)
       )
       .addStringOption((opt) =>
-        opt.setName('second').setDescription('Segundo nombre o @usuario').setRequired(true)
+        opt.setName('second').setDescription('Second name or @user').setRequired(true)
       ),
     USER_INSTALL_ALLOWED_COMMANDS.has('ship')
   ),
@@ -928,22 +969,22 @@ const commandBuilders = [
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('fortune')
-      .setDescription('Abre una galleta de la fortuna'),
+      .setDescription('Open a fortune cookie'),
     USER_INSTALL_ALLOWED_COMMANDS.has('fortune')
   ),
 
-  // 5 COMANDOS OP
+  // 5 OP COMMANDS
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('opannounce')
-      .setDescription('[OP] Envía un anuncio en formato embed')
+      .setDescription('[OP] Send an embed announcement')
       .addStringOption((opt) =>
-        opt.setName('message').setDescription('Texto del anuncio').setRequired(true)
+        opt.setName('message').setDescription('Announcement text').setRequired(true)
       )
       .addChannelOption((opt) =>
         opt
           .setName('channel')
-          .setDescription('Canal destino (opcional)')
+          .setDescription('Target channel (optional)')
           .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
       ),
     false
@@ -952,11 +993,11 @@ const commandBuilders = [
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('oppurge')
-      .setDescription('[OP] Borra mensajes recientes en el canal')
+      .setDescription('[OP] Delete recent messages in the channel')
       .addIntegerOption((opt) =>
         opt
           .setName('amount')
-          .setDescription('Cantidad de mensajes (1-100)')
+          .setDescription('Number of messages (1-100)')
           .setRequired(true)
           .setMinValue(1)
           .setMaxValue(100)
@@ -967,25 +1008,25 @@ const commandBuilders = [
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('oplock')
-      .setDescription('[OP] Bloquea el canal actual para @everyone'),
+      .setDescription('[OP] Lock the current channel for @everyone'),
     false
   ),
 
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('opunlock')
-      .setDescription('[OP] Desbloquea el canal actual para @everyone'),
+      .setDescription('[OP] Unlock the current channel for @everyone'),
     false
   ),
 
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('opslowmode')
-      .setDescription('[OP] Cambia el slowmode del canal en segundos')
+      .setDescription('[OP] Set channel slowmode in seconds')
       .addIntegerOption((opt) =>
         opt
           .setName('seconds')
-          .setDescription('Segundos de slowmode (0 para quitar)')
+          .setDescription('Slowmode seconds (0 to disable)')
           .setRequired(true)
           .setMinValue(0)
           .setMaxValue(21600)
@@ -996,17 +1037,17 @@ const commandBuilders = [
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('opgivecoins')
-      .setDescription('[OP] Da o quita fichas de gambling a un usuario')
+      .setDescription('[OP] Give or remove gambling coins from a user')
       .addUserOption((opt) =>
-        opt.setName('user').setDescription('Usuario').setRequired(true)
+        opt.setName('user').setDescription('Target user').setRequired(true)
       )
       .addIntegerOption((opt) =>
-        opt.setName('amount').setDescription('Cantidad (puede ser negativa para quitar)').setRequired(true)
+        opt.setName('amount').setDescription('Amount (negative to remove)').setRequired(true)
       ),
     false
   ),
 
-  // COMANDOS EXISTENTES
+  // EXISTING COMMANDS
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('nuke')
@@ -1076,7 +1117,7 @@ const client = new Client({
 
 client.once('ready', async () => {
   const panelsCount = Object.keys(persistedState.reactionPanels || {}).length;
-  console.log(`Logged in as ${client.user.tag} | Panels cargados desde bot_data.json: ${panelsCount}`);
+  console.log(`Logged in as ${client.user.tag} | Loaded reaction role panels: ${panelsCount}`);
   startVideoWatcher10s();
 
   const rest = new REST({ version: '10' }).setToken(TOKEN);
@@ -1094,7 +1135,7 @@ client.once('ready', async () => {
 });
 
 // ==========================================
-// SNIPE LISTENERS (5 HORAS)
+// SNIPE LISTENERS (5 HOURS)
 // ==========================================
 client.on('messageDelete', (message) => {
   recordSnipedMessage(message, Date.now());
@@ -1108,7 +1149,7 @@ client.on('messageDeleteBulk', (messages) => {
 });
 
 // ==========================================
-// AUTO-ROL AL UNIRSE AL SERVIDOR (/instaroleadd)
+// AUTO-ROLE ON JOIN (/instaroleadd)
 // ==========================================
 client.on('guildMemberAdd', async (member) => {
   if (!member || !member.guild) return;
@@ -1120,11 +1161,11 @@ client.on('guildMemberAdd', async (member) => {
     (await member.guild.roles.fetch(roleId).catch(() => null));
   if (!role) return;
 
-  await member.roles.add(role, 'Auto-rol configurado con /instaroleadd').catch(() => {});
+  await member.roles.add(role, 'Auto-role configured via /instaroleadd').catch(() => {});
 });
 
 // ==========================================
-// REACTION ROLES: DAR Y QUITAR ROLES AL REACCIONAR
+// REACTION ROLES: ADD & REMOVE ROLES ON REACTION
 // ==========================================
 client.on('messageReactionAdd', async (reaction, user) => {
   if (user.bot) return;
@@ -1161,7 +1202,7 @@ client.on('messageReactionRemove', async (reaction, user) => {
 });
 
 // ==========================================
-// INTERACCIONES (SLASH COMMANDS, MODALS, BOTONES)
+// INTERACTIONS (SLASH COMMANDS, MODALS, BUTTONS)
 // ==========================================
 client.on('interactionCreate', async (interaction) => {
   const botInGuild = Boolean(
@@ -1182,13 +1223,13 @@ client.on('interactionCreate', async (interaction) => {
 
     if (isExternalServer && !USER_INSTALL_ALLOWED_COMMANDS.has(cmd)) {
       return interaction.reply({
-        content: `🚫 El comando \`/${cmd}\` solo funciona en servidores donde el bot está invitado dentro.`,
+        content: `🚫 The \`/${cmd}\` command only works in servers where the bot is invited.`,
         ephemeral: true
       });
     }
 
     // ==========================================
-    // COMANDOS DIVERTIDOS (PARA TODOS)
+    // 5 FUN COMMANDS (FOR EVERYONE)
     // ==========================================
     if (cmd === 'roast') {
       const target = interaction.options.getUser('user') || interaction.user;
@@ -1201,7 +1242,7 @@ client.on('interactionCreate', async (interaction) => {
       const pct = Math.floor(Math.random() * 101);
       const verdict = VIBE_VERDICTS[Math.floor(Math.random() * VIBE_VERDICTS.length)];
       return interaction.reply({
-        content: `✨ **Vibe Check** de **${target}**: **${pct}%** — *${verdict}*`
+        content: `✨ **Vibe Check** for **${target}**: **${pct}%** — *${verdict}*`
       });
     }
 
@@ -1209,7 +1250,7 @@ client.on('interactionCreate', async (interaction) => {
       const question = interaction.options.getString('question');
       const ans = EIGHT_BALL_ANSWERS[Math.floor(Math.random() * EIGHT_BALL_ANSWERS.length)];
       return interaction.reply({
-        content: `🎱 **Pregunta:** ${question}\n**Respuesta:** *${ans}*`
+        content: `🎱 **Question:** ${question}\n**Answer:** *${ans}*`
       });
     }
 
@@ -1226,17 +1267,17 @@ client.on('interactionCreate', async (interaction) => {
 
     if (cmd === 'fortune') {
       const f = FORTUNE_LINES[Math.floor(Math.random() * FORTUNE_LINES.length)];
-      return interaction.reply({ content: `🥠 **Galleta de la fortuna:** *"${f}"*` });
+      return interaction.reply({ content: `🥠 **Fortune Cookie:** *"${f}"*` });
     }
 
     // ==========================================
-    // GAMBLING
+    // GAMBLING & TRANSFER
     // ==========================================
     if (cmd === 'balance') {
       const target = interaction.options.getUser('user') || interaction.user;
       const acc = getUserEconomy(target.id);
       return interaction.reply({
-        content: `🪙 **${target.username}** tiene **${acc.balance.toLocaleString()}** fichas.`
+        content: `🪙 **${target.username}** has **${acc.balance.toLocaleString()}** coins.`
       });
     }
 
@@ -1246,7 +1287,7 @@ client.on('interactionCreate', async (interaction) => {
       const remaining = DAILY_COOLDOWN_MS - (now - acc.lastDaily);
       if (remaining > 0) {
         return interaction.reply({
-          content: `⏳ Ya reclamaste tu recompensa diaria. Vuelve en **${formatTimeAgo(remaining)}**.`,
+          content: `⏳ You already claimed your daily reward. Come back in **${formatTimeAgo(remaining)}**.`,
           ephemeral: true
         });
       }
@@ -1254,7 +1295,7 @@ client.on('interactionCreate', async (interaction) => {
       acc.balance += DAILY_REWARD;
       saveState();
       return interaction.reply({
-        content: `🎁 Reclamaste **+${DAILY_REWARD}** fichas. Balance actual: **${acc.balance.toLocaleString()}** fichas.`
+        content: `🎁 Claimed **+${DAILY_REWARD}** coins! Current balance: **${acc.balance.toLocaleString()}** coins.`
       });
     }
 
@@ -1265,25 +1306,25 @@ client.on('interactionCreate', async (interaction) => {
 
       if (amount > acc.balance) {
         return interaction.reply({
-          content: `❌ No tienes suficientes fichas. Tu balance es **${acc.balance.toLocaleString()}**.`,
+          content: `❌ Not enough coins. Your balance is **${acc.balance.toLocaleString()}**.`,
           ephemeral: true
         });
       }
 
       const result = Math.random() < 0.5 ? 'heads' : 'tails';
-      const label = result === 'heads' ? 'Cara' : 'Cruz';
+      const label = result === 'heads' ? 'Heads' : 'Tails';
 
       if (result === side) {
         acc.balance += amount;
         saveState();
         return interaction.reply({
-          content: `🪙 Cayó **${label}**! Ganaste **+${amount.toLocaleString()}** fichas. Balance: **${acc.balance.toLocaleString()}**.`
+          content: `🪙 It landed on **${label}**! You won **+${amount.toLocaleString()}** coins. Balance: **${acc.balance.toLocaleString()}**.`
         });
       } else {
         acc.balance -= amount;
         saveState();
         return interaction.reply({
-          content: `🪙 Cayó **${label}**... Perdiste **-${amount.toLocaleString()}** fichas. Balance: **${acc.balance.toLocaleString()}**.`
+          content: `🪙 It landed on **${label}**... You lost **-${amount.toLocaleString()}** coins. Balance: **${acc.balance.toLocaleString()}**.`
         });
       }
     }
@@ -1294,7 +1335,7 @@ client.on('interactionCreate', async (interaction) => {
 
       if (amount > acc.balance) {
         return interaction.reply({
-          content: `❌ No tienes suficientes fichas. Tu balance es **${acc.balance.toLocaleString()}**.`,
+          content: `❌ Not enough coins. Your balance is **${acc.balance.toLocaleString()}**.`,
           ephemeral: true
         });
       }
@@ -1305,21 +1346,21 @@ client.on('interactionCreate', async (interaction) => {
       const r3 = symbols[Math.floor(Math.random() * symbols.length)];
 
       let payout = 0;
-      let outcomeText = `Perdiste **-${amount.toLocaleString()}** fichas.`;
+      let outcomeText = `You lost **-${amount.toLocaleString()}** coins.`;
 
       if (r1 === r2 && r2 === r3) {
         payout = amount * 4;
-        outcomeText = `🎉 **¡JACKPOT TRIPLE!** Ganaste **+${payout.toLocaleString()}** fichas.`;
+        outcomeText = `🎉 **TRIPLE JACKPOT!** You won **+${payout.toLocaleString()}** coins.`;
       } else if (r1 === r2 || r2 === r3 || r1 === r3) {
         payout = Math.max(1, Math.floor(amount * 1.5));
-        outcomeText = `✨ **¡Par!** Ganaste **+${payout.toLocaleString()}** fichas.`;
+        outcomeText = `✨ **PAIR WIN!** You won **+${payout.toLocaleString()}** coins.`;
       }
 
       acc.balance = acc.balance - amount + payout;
       saveState();
 
       return interaction.reply({
-        content: `🎰 [ ${r1} | ${r2} | ${r3} ]\n${outcomeText} Balance actual: **${acc.balance.toLocaleString()}**.`
+        content: `🎰 [ ${r1} | ${r2} | ${r3} ]\n${outcomeText} Current balance: **${acc.balance.toLocaleString()}**.`
       });
     }
 
@@ -1329,7 +1370,7 @@ client.on('interactionCreate', async (interaction) => {
 
       if (amount > acc.balance) {
         return interaction.reply({
-          content: `❌ No tienes suficientes fichas. Tu balance es **${acc.balance.toLocaleString()}**.`,
+          content: `❌ Not enough coins. Your balance is **${acc.balance.toLocaleString()}**.`,
           ephemeral: true
         });
       }
@@ -1340,35 +1381,141 @@ client.on('interactionCreate', async (interaction) => {
         acc.balance += win;
         saveState();
         return interaction.reply({
-          content: `🎲 Sacaste **${roll}**! Ganaste **+${win.toLocaleString()}** fichas. Balance: **${acc.balance.toLocaleString()}**.`
+          content: `🎲 You rolled **${roll}**! You won **+${win.toLocaleString()}** coins. Balance: **${acc.balance.toLocaleString()}**.`
         });
       } else {
         acc.balance -= amount;
         saveState();
         return interaction.reply({
-          content: `🎲 Sacaste **${roll}**... Perdiste **-${amount.toLocaleString()}** fichas. Balance: **${acc.balance.toLocaleString()}**.`
+          content: `🎲 You rolled **${roll}**... You lost **-${amount.toLocaleString()}** coins. Balance: **${acc.balance.toLocaleString()}**.`
         });
       }
     }
 
+    if (cmd === 'duel') {
+      const opponent = interaction.options.getUser('user');
+      const amount = interaction.options.getInteger('amount');
+      const sideOpt = interaction.options.getString('side') || (Math.random() < 0.5 ? 'heads' : 'tails');
+
+      if (!opponent || opponent.bot || opponent.id === interaction.user.id) {
+        return interaction.reply({
+          content: '❌ Pick another real user (not yourself or a bot) to bet against.',
+          ephemeral: true
+        });
+      }
+
+      const challengerAcc = getUserEconomy(interaction.user.id);
+      const opponentAcc = getUserEconomy(opponent.id);
+
+      if (amount > challengerAcc.balance) {
+        return interaction.reply({
+          content: `❌ You don't have enough coins (**${challengerAcc.balance.toLocaleString()}** available).`,
+          ephemeral: true
+        });
+      }
+
+      if (amount > opponentAcc.balance) {
+        return interaction.reply({
+          content: `❌ **${opponent.username}** only has **${opponentAcc.balance.toLocaleString()}** coins.`,
+          ephemeral: true
+        });
+      }
+
+      const duelId = `${interaction.user.id}_${opponent.id}_${Date.now()}`;
+      const expiresAt = Date.now() + DUEL_TIMEOUT_MS;
+
+      activeDuels.set(duelId, {
+        challengerId: interaction.user.id,
+        opponentId: opponent.id,
+        amount,
+        challengerPick: sideOpt,
+        expiresAt
+      });
+
+      const embed = new EmbedBuilder()
+        .setTitle('⚔️ 1v1 Coin Bet Challenge')
+        .setDescription(
+          `${interaction.user} challenges ${opponent} for **${amount.toLocaleString()}** coins each!\n` +
+          `• **Pot:** **${(amount * 2).toLocaleString()}** coins\n` +
+          `• **${interaction.user.username}'s pick:** **${sideOpt === 'heads' ? 'Heads' : 'Tails'}**\n` +
+          `• **Expires in:** 60 seconds`
+        )
+        .setColor(0xfee75c);
+
+      const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+          .setCustomId(`duel_accept_${duelId}`)
+          .setLabel('Accept Bet')
+          .setStyle(ButtonStyle.Success),
+        new ButtonBuilder()
+          .setCustomId(`duel_decline_${duelId}`)
+          .setLabel('Decline')
+          .setStyle(ButtonStyle.Danger)
+      );
+
+      setTimeout(() => {
+        if (activeDuels.has(duelId)) {
+          activeDuels.delete(duelId);
+        }
+      }, DUEL_TIMEOUT_MS + 1000);
+
+      return interaction.reply({
+        content: `${opponent}`,
+        embeds: [embed],
+        components: [row]
+      });
+    }
+
+    if (cmd === 'transfer') {
+      const recipient = interaction.options.getUser('user');
+      const amount = interaction.options.getInteger('amount');
+
+      if (!recipient || recipient.bot || recipient.id === interaction.user.id) {
+        return interaction.reply({
+          content: '❌ Pick another real user (not yourself or a bot) to transfer coins to.',
+          ephemeral: true
+        });
+      }
+
+      const senderAcc = getUserEconomy(interaction.user.id);
+      if (amount > senderAcc.balance) {
+        return interaction.reply({
+          content: `❌ You don't have enough coins to transfer **${amount.toLocaleString()}**. Your balance is **${senderAcc.balance.toLocaleString()}**.`,
+          ephemeral: true
+        });
+      }
+
+      const recipientAcc = getUserEconomy(recipient.id);
+      senderAcc.balance -= amount;
+      recipientAcc.balance += amount;
+      saveState();
+
+      return interaction.reply({
+        content:
+          `💸 ${interaction.user} transferred **${amount.toLocaleString()}** coins to ${recipient}!\n` +
+          `• **Your new balance:** **${senderAcc.balance.toLocaleString()}**\n` +
+          `• **${recipient.username}'s new balance:** **${recipientAcc.balance.toLocaleString()}**`
+      });
+    }
+
     // ==========================================
-    // SNIPE (ÚLTIMAS 5 HORAS)
+    // SNIPE (PAST 5 HOURS)
     // ==========================================
     if (cmd === 'snipe') {
-      const count = interaction.options.getInteger('cantidad') || 1;
+      const count = interaction.options.getInteger('amount') || 1;
       const now = Date.now();
       const validMessages = pruneExpiredSnipes(interaction.channelId, now);
 
       if (validMessages.length === 0) {
         return interaction.reply({
-          content: '🕵️ No hay mensajes eliminados en las **últimas 5 horas** en este canal.',
+          content: '🕵️ No deleted messages found in the **past 5 hours** in this channel.',
           ephemeral: true
         });
       }
 
       const slice = validMessages.slice(0, count);
       const embed = new EmbedBuilder()
-        .setTitle(`🕵️ Mensajes eliminados (últimas 5 horas) — ${slice.length}/${validMessages.length}`)
+        .setTitle(`🕵️ Deleted Messages (Past 5 Hours) — ${slice.length}/${validMessages.length}`)
         .setColor(0x2b2d31)
         .setTimestamp();
 
@@ -1376,10 +1523,10 @@ client.on('interactionCreate', async (interaction) => {
         const item = slice[i];
         const ago = formatTimeAgo(now - item.deletedAt);
         const attachLine = item.attachments.length
-          ? `\n📎 Archivos: ${item.attachments.join(', ')}`
+          ? `\n📎 Attachments: ${item.attachments.join(', ')}`
           : '';
         embed.addFields({
-          name: `${i + 1}. ${item.authorTag} — hace ${ago}`,
+          name: `${i + 1}. ${item.authorTag} — ${ago} ago`,
           value: `${item.content.slice(0, 900)}${attachLine}`.slice(0, 1024),
           inline: false
         });
@@ -1389,7 +1536,7 @@ client.on('interactionCreate', async (interaction) => {
     }
 
     // ==========================================
-    // PERMISOS Y COMANDOS OP
+    // PERMISSIONS & OP COMMANDS
     // ==========================================
     if (cmd === 'givecommandspermission') {
       if (!isPrimaryController(actorMember, interaction.user.id)) {
@@ -1469,50 +1616,50 @@ client.on('interactionCreate', async (interaction) => {
       const msgText = interaction.options.getString('message');
       const targetCh = interaction.options.getChannel('channel') || interaction.channel;
       if (!targetCh || !targetCh.isTextBased()) {
-        return interaction.reply({ content: '❌ Canal inválido.', ephemeral: true });
+        return interaction.reply({ content: '❌ Invalid channel.', ephemeral: true });
       }
       const embed = new EmbedBuilder()
-        .setTitle('📢 Anuncio OP')
+        .setTitle('📢 OP Announcement')
         .setDescription(msgText)
         .setColor(0xfee75c)
         .setTimestamp();
       await targetCh.send({ embeds: [embed] }).catch(() => null);
-      return interaction.reply({ content: `✅ Anuncio enviado en ${targetCh}.`, ephemeral: true });
+      return interaction.reply({ content: `✅ Announcement sent in ${targetCh}.`, ephemeral: true });
     }
 
     if (cmd === 'oppurge') {
       const amount = interaction.options.getInteger('amount');
       if (!interaction.channel || !interaction.channel.isTextBased() || !interaction.channel.bulkDelete) {
-        return interaction.reply({ content: '❌ No puedo borrar mensajes en este canal.', ephemeral: true });
+        return interaction.reply({ content: '❌ Cannot delete messages in this channel.', ephemeral: true });
       }
       const deleted = await interaction.channel.bulkDelete(amount, true).catch(() => null);
       return interaction.reply({
-        content: `🧹 Borrados **${deleted ? deleted.size : 0}** mensajes.`,
+        content: `🧹 Deleted **${deleted ? deleted.size : 0}** messages.`,
         ephemeral: true
       });
     }
 
     if (cmd === 'oplock' || cmd === 'opunlock') {
       if (!interaction.channel || !interaction.guild || !interaction.channel.permissionOverwrites) {
-        return interaction.reply({ content: '❌ No se puede modificar este canal.', ephemeral: true });
+        return interaction.reply({ content: '❌ Cannot modify this channel.', ephemeral: true });
       }
       const lockState = cmd === 'oplock';
       await interaction.channel.permissionOverwrites
         .edit(interaction.guild.roles.everyone, { SendMessages: lockState ? false : null })
         .catch(() => null);
       return interaction.reply({
-        content: lockState ? '🔒 Canal bloqueado para `@everyone`.' : '🔓 Canal desbloqueado para `@everyone`.'
+        content: lockState ? '🔒 Channel locked for `@everyone`.' : '🔓 Channel unlocked for `@everyone`.'
       });
     }
 
     if (cmd === 'opslowmode') {
       const seconds = interaction.options.getInteger('seconds');
       if (!interaction.channel || !interaction.channel.setRateLimitPerUser) {
-        return interaction.reply({ content: '❌ No se puede cambiar el slowmode aquí.', ephemeral: true });
+        return interaction.reply({ content: '❌ Cannot update slowmode here.', ephemeral: true });
       }
       await interaction.channel.setRateLimitPerUser(seconds).catch(() => null);
       return interaction.reply({
-        content: `⏱️ Slowmode configurado en **${seconds}** segundo(s).`,
+        content: `⏱️ Slowmode set to **${seconds}** second(s).`,
         ephemeral: true
       });
     }
@@ -1522,7 +1669,7 @@ client.on('interactionCreate', async (interaction) => {
       const amount = interaction.options.getInteger('amount');
       const newBal = addUserBalance(user.id, amount);
       return interaction.reply({
-        content: `🪙 Balance de **${user.username}** actualizado (${amount >= 0 ? `+${amount}` : amount}). Total: **${newBal.toLocaleString()}**.`,
+        content: `🪙 Updated **${user.username}**'s balance (${amount >= 0 ? `+${amount}` : amount}). Total: **${newBal.toLocaleString()}**.`,
         ephemeral: true
       });
     }
@@ -1535,7 +1682,7 @@ client.on('interactionCreate', async (interaction) => {
         delete persistedState.autoRoles[interaction.guild.id];
         saveState();
         return interaction.reply({
-          content: '🗑️ Auto-rol desactivado para este servidor.',
+          content: '🗑️ Auto-role cleared for this server.',
           ephemeral: true
         });
       }
@@ -1544,8 +1691,8 @@ client.on('interactionCreate', async (interaction) => {
         const currentRoleId = persistedState.autoRoles[interaction.guild.id];
         return interaction.reply({
           content: currentRoleId
-            ? `ℹ️ Auto-rol actual al unirse: <@&${currentRoleId}>. Usa \`role:@rol\` para cambiarlo o \`clear:True\` para quitarlo.`
-            : 'ℹ️ No hay ningún auto-rol configurado. Usa `/instaroleadd role:@rol` para configurarlo.',
+            ? `ℹ️ Current join auto-role: <@&${currentRoleId}>. Use \`role:@role\` to update or \`clear:True\` to remove.`
+            : 'ℹ️ No auto-role configured. Use `/instaroleadd role:@role` to set one.',
           ephemeral: true
         });
       }
@@ -1554,7 +1701,7 @@ client.on('interactionCreate', async (interaction) => {
       saveState();
 
       return interaction.reply({
-        content: `✅ Listo: cuando alguien se una al servidor se le añadirá automáticamente el rol ${roleOpt}.`,
+        content: `✅ Done! New members joining this server will automatically get ${roleOpt}.`,
         ephemeral: true
       });
     }
@@ -1576,7 +1723,7 @@ client.on('interactionCreate', async (interaction) => {
 
       if (!existing || existing.guildId !== interaction.guild.id) {
         return interaction.reply({
-          content: '❌ No encontré ningún panel de Reaction Roles con ese `message_id` en este servidor.',
+          content: '❌ Could not find any Reaction Roles panel with that `message_id` in this server.',
           ephemeral: true
         });
       }
@@ -1616,8 +1763,8 @@ client.on('interactionCreate', async (interaction) => {
 
       return interaction.editReply({
         content: addResult.ok
-          ? `✅ Configurado en ${targetChannel}. Solo anunciará **videos nuevos** (revisando cada 10s, sin repetir anteriores).`
-          : `⚠️ Canal guardado en ${targetChannel}, pero: ${addResult.error}`,
+          ? `✅ Configured in ${targetChannel}. Announcing **new videos only** (checked every 10s, no duplicates).`
+          : `⚠️ Channel saved to ${targetChannel}, but: ${addResult.error}`,
         ...ui
       });
     }
@@ -1766,7 +1913,7 @@ client.on('interactionCreate', async (interaction) => {
 
       const session = rrWizardSessions.get(interaction.user.id);
       if (!session || !interaction.guild) {
-        return interaction.editReply({ content: '❌ Sesión expirada. Vuelve a ejecutar `/reaction_roles`.' });
+        return interaction.editReply({ content: '❌ Session expired. Run `/reaction_roles` again.' });
       }
 
       const title = interaction.fields.getTextInputValue('rr_title').trim();
@@ -1778,9 +1925,9 @@ client.on('interactionCreate', async (interaction) => {
       if (mappings.length === 0) {
         return interaction.editReply({
           content:
-            `❌ No pude leer ningún par válido.\nUsa una línea por rol así:\n` +
+            `❌ Could not parse any valid pair.\nUse one line per role like this:\n` +
             `\`🎉 = @announcement🎉\`\n\`👀 = @sneak peaks👀\`\n\`🥹 = @OG🥹\`\n\n` +
-            (errors.length ? `Detalles:\n${errors.join('\n')}` : '')
+            (errors.length ? `Details:\n${errors.join('\n')}` : '')
         });
       }
 
@@ -1789,12 +1936,12 @@ client.on('interactionCreate', async (interaction) => {
       if (session.mode === 'create') {
         const targetChannel = interaction.guild.channels.cache.get(session.channelId);
         if (!targetChannel || !targetChannel.isTextBased()) {
-          return interaction.editReply({ content: '❌ No pude acceder al canal.' });
+          return interaction.editReply({ content: '❌ Could not access the channel.' });
         }
 
         const panelMsg = await targetChannel.send({ embeds: [embed] }).catch(() => null);
         if (!panelMsg) {
-          return interaction.editReply({ content: '❌ No pude enviar el mensaje de Reaction Roles.' });
+          return interaction.editReply({ content: '❌ Could not send the Reaction Roles message.' });
         }
 
         for (const m of mappings) {
@@ -1813,8 +1960,8 @@ client.on('interactionCreate', async (interaction) => {
 
         return interaction.editReply({
           content:
-            `✅ Panel creado con **${mappings.length}** rol(es) (guardado en \`bot_data.json\` para no tener que rehacerlo al actualizar).` +
-            (errors.length ? `\n⚠️ Líneas omitidas:\n${errors.join('\n')}` : '')
+            `✅ Panel created with **${mappings.length}** role(s) (saved to \`bot_data.json\` across updates).` +
+            (errors.length ? `\n⚠️ Skipped lines:\n${errors.join('\n')}` : '')
         });
       }
 
@@ -1825,7 +1972,7 @@ client.on('interactionCreate', async (interaction) => {
           : null;
 
         if (!panelMsg) {
-          return interaction.editReply({ content: '❌ No encontré el mensaje original para editarlo.' });
+          return interaction.editReply({ content: '❌ Could not find the original panel message to edit.' });
         }
 
         await panelMsg.edit({ embeds: [embed] }).catch(() => {});
@@ -1846,8 +1993,8 @@ client.on('interactionCreate', async (interaction) => {
 
         return interaction.editReply({
           content:
-            `✅ Panel actualizado con **${mappings.length}** rol(es).` +
-            (errors.length ? `\n⚠️ Líneas omitidas:\n${errors.join('\n')}` : '')
+            `✅ Panel updated with **${mappings.length}** role(s).` +
+            (errors.length ? `\n⚠️ Skipped lines:\n${errors.join('\n')}` : '')
         });
       }
     }
@@ -1865,31 +2012,90 @@ client.on('interactionCreate', async (interaction) => {
 
       const ui = buildVideoConfigUI(guildId);
       return interaction.editReply({
-        content: `✅ Agregado: **${res.url}** (videos actuales marcados como vistos para anunciar solo los nuevos).`,
+        content: `✅ Added **${res.url}** (existing videos marked as seen so only new uploads are announced).`,
         ...ui
       });
     }
   }
 
-  if (interaction.isButton() && interaction.customId.startsWith('yt_add_btn_')) {
-    if (!canUseRestrictedCommands(actorMember, interaction.user.id, isExternalServer)) {
-      return interaction.reply({ content: '🚫 Sin permiso para agregar enlaces.', ephemeral: true });
+  if (interaction.isButton()) {
+    if (interaction.customId.startsWith('duel_accept_') || interaction.customId.startsWith('duel_decline_')) {
+      const isAccept = interaction.customId.startsWith('duel_accept_');
+      const duelId = interaction.customId.replace(/^duel_(accept|decline)_/, '');
+      const duel = activeDuels.get(duelId);
+
+      if (!duel || Date.now() > duel.expiresAt) {
+        activeDuels.delete(duelId);
+        return interaction.reply({ content: '❌ This bet challenge expired or is no longer active.', ephemeral: true });
+      }
+
+      if (interaction.user.id !== duel.opponentId) {
+        return interaction.reply({ content: '🚫 Only the challenged user can respond to this bet.', ephemeral: true });
+      }
+
+      activeDuels.delete(duelId);
+
+      if (!isAccept) {
+        return interaction.update({
+          content: `❌ <@${duel.opponentId}> declined the **${duel.amount.toLocaleString()}** coin bet from <@${duel.challengerId}>.`,
+          embeds: [],
+          components: []
+        });
+      }
+
+      const challengerAcc = getUserEconomy(duel.challengerId);
+      const opponentAcc = getUserEconomy(duel.opponentId);
+
+      if (duel.amount > challengerAcc.balance || duel.amount > opponentAcc.balance) {
+        return interaction.update({
+          content: '❌ Bet cancelled because one of the players no longer has enough coins.',
+          embeds: [],
+          components: []
+        });
+      }
+
+      const outcome = Math.random() < 0.5 ? 'heads' : 'tails';
+      const outcomeLabel = outcome === 'heads' ? 'Heads' : 'Tails';
+      const challengerWon = outcome === duel.challengerPick;
+      const winnerId = challengerWon ? duel.challengerId : duel.opponentId;
+      const loserId = challengerWon ? duel.opponentId : duel.challengerId;
+
+      const winnerAcc = getUserEconomy(winnerId);
+      const loserAcc = getUserEconomy(loserId);
+      winnerAcc.balance += duel.amount;
+      loserAcc.balance = Math.max(0, loserAcc.balance - duel.amount);
+      saveState();
+
+      return interaction.update({
+        content:
+          `🪙 Coin landed on **${outcomeLabel}**!\n` +
+          `🏆 <@${winnerId}> won **+${duel.amount.toLocaleString()}** coins from <@${loserId}>! ` +
+          `(Balances: <@${winnerId}> **${winnerAcc.balance.toLocaleString()}** | <@${loserId}> **${loserAcc.balance.toLocaleString()}**)` ,
+        embeds: [],
+        components: []
+      });
     }
 
-    const guildId = interaction.customId.replace('yt_add_btn_', '');
-    const modal = new ModalBuilder()
-      .setCustomId(`yt_add_modal_${guildId}`)
-      .setTitle('Agregar enlace de YouTube');
+    if (interaction.customId.startsWith('yt_add_btn_')) {
+      if (!canUseRestrictedCommands(actorMember, interaction.user.id, isExternalServer)) {
+        return interaction.reply({ content: '🚫 No permission to add links.', ephemeral: true });
+      }
 
-    const urlInput = new TextInputBuilder()
-      .setCustomId('yt_new_url')
-      .setLabel('Enlace del canal o @usuario de YouTube')
-      .setStyle(TextInputStyle.Short)
-      .setPlaceholder('https://www.youtube.com/@NombreCanal')
-      .setRequired(true);
+      const guildId = interaction.customId.replace('yt_add_btn_', '');
+      const modal = new ModalBuilder()
+        .setCustomId(`yt_add_modal_${guildId}`)
+        .setTitle('Add YouTube Link');
 
-    modal.addComponents(new ActionRowBuilder().addComponents(urlInput));
-    return interaction.showModal(modal);
+      const urlInput = new TextInputBuilder()
+        .setCustomId('yt_new_url')
+        .setLabel('YouTube Channel URL or @handle')
+        .setStyle(TextInputStyle.Short)
+        .setPlaceholder('https://www.youtube.com/@ChannelName')
+        .setRequired(true);
+
+      modal.addComponents(new ActionRowBuilder().addComponents(urlInput));
+      return interaction.showModal(modal);
+    }
   }
 });
 
