@@ -44,6 +44,7 @@ const USER_INSTALL_ALLOWED_COMMANDS = new Set([
   'dice',
   'duel',
   'transfer',
+  'poolbet',
   'roast',
   'vibecheck',
   '8ball',
@@ -60,6 +61,7 @@ const STARTING_BALANCE = 1000;
 const DAILY_REWARD = 500;
 const DAILY_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const DUEL_TIMEOUT_MS = 60 * 1000;
+const POOLBET_DURATION_MS = 60 * 1000;
 
 function createDefaultState() {
   return {
@@ -109,6 +111,9 @@ const rrWizardSessions = new Map();
 
 // Active 1v1 bets: duelId -> { challengerId, opponentId, amount, challengerPick, expiresAt }
 const activeDuels = new Map();
+
+// Active open pool bets: poolId -> { hostId, amount, hostSide, entrants: Set<string>, expiresAt, settled }
+const activePoolBets = new Map();
 
 // Deleted message store for /snipe (past 5 hours)
 // channelId -> Array<{ authorTag, authorId, content, attachments, deletedAt, messageId }>
@@ -210,6 +215,101 @@ function addUserBalance(userId, delta) {
   acc.balance = Math.max(0, Math.floor(acc.balance + delta));
   saveState();
   return acc.balance;
+}
+
+function buildPoolBetEmbed(pool) {
+  const sideLabel = pool.hostSide === 'heads' ? 'Heads' : 'Tails';
+  const counterLabel = pool.hostSide === 'heads' ? 'Tails' : 'Heads';
+  const entrantsList = Array.from(pool.entrants);
+  const entrantsText = entrantsList.length
+    ? entrantsList.map((id) => `<@${id}>`).join(', ')
+    : 'Nobody yet — click **Join** to bet against!';
+
+  return new EmbedBuilder()
+    .setTitle('🎲 Open Pool Bet — Click Join to Bet Against!')
+    .setDescription(
+      `<@${pool.hostId}> started a bet for **${pool.amount.toLocaleString()}** coins per player!\n` +
+      `• **Host pick:** **${sideLabel}** (Challengers take **${counterLabel}**)\n` +
+      `• **Players against (${entrantsList.length}):** ${entrantsText}\n` +
+      `• **Window:** 60 seconds`
+    )
+    .setColor(0x5865f2);
+}
+
+async function settlePoolBet(interaction, poolId) {
+  const pool = activePoolBets.get(poolId);
+  if (!pool || pool.settled) return;
+  pool.settled = true;
+  activePoolBets.delete(poolId);
+
+  const validEntrants = Array.from(pool.entrants).filter((userId) => {
+    const acc = getUserEconomy(userId);
+    return acc.balance >= pool.amount;
+  });
+
+  const hostAcc = getUserEconomy(pool.hostId);
+  const maxAffordableHost = Math.floor(hostAcc.balance / pool.amount);
+  const finalEntrants = validEntrants.slice(0, Math.max(0, maxAffordableHost));
+
+  if (finalEntrants.length === 0) {
+    await interaction
+      .editReply({
+        content: `⏹️ Pool bet ended with **0** eligible challengers against <@${pool.hostId}>. No coins moved.`,
+        embeds: [],
+        components: []
+      })
+      .catch(() => {});
+    return;
+  }
+
+  const outcome = Math.random() < 0.5 ? 'heads' : 'tails';
+  const outcomeLabel = outcome === 'heads' ? 'Heads' : 'Tails';
+  const hostWon = outcome === pool.hostSide;
+  const totalPot = pool.amount * finalEntrants.length;
+
+  if (hostWon) {
+    hostAcc.balance += totalPot;
+    for (const entrantId of finalEntrants) {
+      const eAcc = getUserEconomy(entrantId);
+      eAcc.balance = Math.max(0, eAcc.balance - pool.amount);
+    }
+    saveState();
+
+    const losersMentions = finalEntrants.map((id) => `<@${id}>`).join(', ');
+    await interaction
+      .editReply({
+        content:
+          `🪙 Coin landed on **${outcomeLabel}**!\n` +
+          `🏆 <@${pool.hostId}> won **+${totalPot.toLocaleString()}** coins against ${losersMentions}!\n` +
+          `• **${interaction.user.username || 'Host'} balance:** **${hostAcc.balance.toLocaleString()}**`,
+        embeds: [],
+        components: []
+      })
+      .catch(() => {});
+  } else {
+    hostAcc.balance = Math.max(0, hostAcc.balance - totalPot);
+    for (const entrantId of finalEntrants) {
+      const eAcc = getUserEconomy(entrantId);
+      eAcc.balance += pool.amount;
+    }
+    saveState();
+
+    const winnersSummary = finalEntrants
+      .map((id) => `<@${id}> (**+${pool.amount.toLocaleString()}**, bal: **${getUserEconomy(id).balance.toLocaleString()}**)`)
+      .join(', ');
+
+    await interaction
+      .editReply({
+        content:
+          `🪙 Coin landed on **${outcomeLabel}**!\n` +
+          `🎉 Challengers beat <@${pool.hostId}> (**-${totalPot.toLocaleString()}** total)!\n` +
+          `• **Winners:** ${winnersSummary}\n` +
+          `• **Host balance:** **${hostAcc.balance.toLocaleString()}**`,
+        embeds: [],
+        components: []
+      })
+      .catch(() => {});
+  }
 }
 
 // ==========================================
@@ -922,6 +1022,25 @@ const commandBuilders = [
     USER_INSTALL_ALLOWED_COMMANDS.has('transfer')
   ),
 
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('poolbet')
+      .setDescription('Start an open bet so anyone can click Join to bet against you')
+      .addIntegerOption((opt) =>
+        opt.setName('amount').setDescription('Coins per player').setRequired(true).setMinValue(1)
+      )
+      .addStringOption((opt) =>
+        opt
+          .setName('side')
+          .setDescription('Your coin side (optional)')
+          .addChoices(
+            { name: 'Heads', value: 'heads' },
+            { name: 'Tails', value: 'tails' }
+          )
+      ),
+    USER_INSTALL_ALLOWED_COMMANDS.has('poolbet')
+  ),
+
   // 5 FUN COMMANDS (FOR EVERYONE)
   applyInstallContexts(
     new SlashCommandBuilder()
@@ -1271,7 +1390,7 @@ client.on('interactionCreate', async (interaction) => {
     }
 
     // ==========================================
-    // GAMBLING & TRANSFER
+    // GAMBLING, DUEL, TRANSFER & POOLBET
     // ==========================================
     if (cmd === 'balance') {
       const target = interaction.options.getUser('user') || interaction.user;
@@ -1496,6 +1615,46 @@ client.on('interactionCreate', async (interaction) => {
           `• **Your new balance:** **${senderAcc.balance.toLocaleString()}**\n` +
           `• **${recipient.username}'s new balance:** **${recipientAcc.balance.toLocaleString()}**`
       });
+    }
+
+    if (cmd === 'poolbet') {
+      const amount = interaction.options.getInteger('amount');
+      const sideOpt = interaction.options.getString('side') || (Math.random() < 0.5 ? 'heads' : 'tails');
+      const hostAcc = getUserEconomy(interaction.user.id);
+
+      if (amount > hostAcc.balance) {
+        return interaction.reply({
+          content: `❌ Not enough coins (**${hostAcc.balance.toLocaleString()}** available).`,
+          ephemeral: true
+        });
+      }
+
+      const poolId = `${interaction.user.id}_${Date.now()}`;
+      const pool = {
+        hostId: interaction.user.id,
+        amount,
+        hostSide: sideOpt,
+        entrants: new Set(),
+        expiresAt: Date.now() + POOLBET_DURATION_MS,
+        settled: false
+      };
+      activePoolBets.set(poolId, pool);
+
+      const embed = buildPoolBetEmbed(pool);
+      const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+          .setCustomId(`pool_join_${poolId}`)
+          .setLabel('Join')
+          .setStyle(ButtonStyle.Primary)
+      );
+
+      await interaction.reply({ embeds: [embed], components: [row] });
+
+      setTimeout(() => {
+        settlePoolBet(interaction, poolId).catch(() => {});
+      }, POOLBET_DURATION_MS);
+
+      return;
     }
 
     // ==========================================
@@ -2019,6 +2178,46 @@ client.on('interactionCreate', async (interaction) => {
   }
 
   if (interaction.isButton()) {
+    if (interaction.customId.startsWith('pool_join_')) {
+      const poolId = interaction.customId.replace('pool_join_', '');
+      const pool = activePoolBets.get(poolId);
+
+      if (!pool || pool.settled || Date.now() > pool.expiresAt) {
+        return interaction.reply({ content: '❌ This pool bet is already closed.', ephemeral: true });
+      }
+
+      if (interaction.user.id === pool.hostId) {
+        return interaction.reply({ content: '❌ You are the host of this bet; others click **Join** to bet against you.', ephemeral: true });
+      }
+
+      if (pool.entrants.has(interaction.user.id)) {
+        return interaction.reply({ content: 'ℹ️ You already joined this bet.', ephemeral: true });
+      }
+
+      const acc = getUserEconomy(interaction.user.id);
+      if (pool.amount > acc.balance) {
+        return interaction.reply({
+          content: `❌ You need **${pool.amount.toLocaleString()}** coins to join (you have **${acc.balance.toLocaleString()}**).`,
+          ephemeral: true
+        });
+      }
+
+      const hostAcc = getUserEconomy(pool.hostId);
+      const nextCount = pool.entrants.size + 1;
+      if (pool.amount * nextCount > hostAcc.balance) {
+        return interaction.reply({
+          content: `❌ <@${pool.hostId}> doesn't have enough coins to cover another challenger right now.`,
+          ephemeral: true
+        });
+      }
+
+      pool.entrants.add(interaction.user.id);
+      const updatedEmbed = buildPoolBetEmbed(pool);
+
+      await interaction.update({ embeds: [updatedEmbed] }).catch(() => {});
+      return;
+    }
+
     if (interaction.customId.startsWith('duel_accept_') || interaction.customId.startsWith('duel_decline_')) {
       const isAccept = interaction.customId.startsWith('duel_accept_');
       const duelId = interaction.customId.replace(/^duel_(accept|decline)_/, '');
