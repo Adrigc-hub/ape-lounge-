@@ -22,14 +22,13 @@ const {
 
 const TOKEN = process.env.TOKEN;
 const CLIENT_ID = process.env.CLIENT_ID;
-const GUILD_ID = process.env.GUILD_ID; // Leave empty for global registration (Guild Install + User Install)
+const GUILD_ID = process.env.GUILD_ID;
 
 if (!TOKEN || !CLIENT_ID) {
   console.error('Missing TOKEN or CLIENT_ID in environment variables.');
   process.exit(1);
 }
 
-// 1 Googolplex = 10^(10^100) using BigInt so precision & comparisons never overflow
 const GOOGOLPLEX = 10n ** (10n ** 100n);
 
 function toBigIntSafe(val, fallback = 0n) {
@@ -121,9 +120,6 @@ function hasInfiniteLuckConfig(luckConfig) {
   return Boolean(luckConfig && typeof luckConfig === 'object' && luckConfig.mode === 'infinite');
 }
 
-// ==========================================
-// 50 UNIQUE GAMBLING COMMANDS WITH DISTINCT MECHANICS
-// ==========================================
 const EXTRA_GAMBLE_GAMES = [
   { name: 'roulette_nova', title: 'Nova Wheel', mechanic: 'red/black/green pocket spin', baseChance: 0.48, winNum: 2, winDen: 1, emoji: '🎡', samples: ['🔴 Crimson 14', '⚫ Obsidian 07', '🟢 Nova Zero'] },
   { name: 'blackjack_blitz', title: 'Blackjack Blitz', mechanic: 'beat dealer 21 draw', baseChance: 0.49, winNum: 5, winDen: 2, emoji: '🃏', samples: ['🃏 Natural 21', '🂠 Soft 20', '💥 Bust 23'] },
@@ -179,9 +175,6 @@ const EXTRA_GAMBLE_GAMES = [
 
 const EXTRA_GAMBLE_MAP = new Map(EXTRA_GAMBLE_GAMES.map((g) => [g.name, g]));
 
-// ==========================================
-// COMMANDS ALLOWED FOR USER INSTALL (SERVERS WHERE THE BOT IS NOT IN)
-// ==========================================
 const USER_INSTALL_ALLOWED_COMMANDS = new Set([
   'a',
   'nuke',
@@ -207,9 +200,6 @@ const USER_INSTALL_ALLOWED_COMMANDS = new Set([
   ...EXTRA_GAMBLE_GAMES.map((g) => g.name)
 ]);
 
-// ==========================================
-// DISK PERSISTENCE (bot_data.json)
-// ==========================================
 const DATA_FILE = path.join(__dirname, 'bot_data.json');
 const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
 const STARTING_BALANCE = 1000n;
@@ -218,9 +208,9 @@ const DAILY_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const DUEL_TIMEOUT_MS = 60 * 1000;
 const POOLBET_DURATION_MS = 60 * 1000;
 
-const LOAN_INTEREST_INTERVAL_MS = 5 * 60 * 1000; // Every 5 minutes
-const LOAN_DURATION_MS = 60 * 60 * 1000; // 1 hour to repay
-const GAMBLING_BAN_MS = 24 * 60 * 60 * 1000; // 1 day gambling ban on default
+const LOAN_INTEREST_INTERVAL_MS = 5 * 60 * 1000;
+const LOAN_DURATION_MS = 60 * 60 * 1000;
+const GAMBLING_BAN_MS = 24 * 60 * 60 * 1000;
 const BLACKLIST_ROLE_NAME = 'black listed from gambling';
 
 function createDefaultState() {
@@ -271,22 +261,11 @@ function saveState() {
 const grantedCommandUsers = new Set(persistedState.grantedUsers);
 const BOT_OWNER_ID = process.env.BOT_OWNER_ID || null;
 
-// Temporary sessions for /reaction_roles and /rredit
 const rrWizardSessions = new Map();
-
-// Active 1v1 bets: duelId -> { challengerId, opponentId, amount, challengerPick, expiresAt }
 const activeDuels = new Map();
-
-// Active open pool bets: poolId -> { hostId, amount, hostSide, entrants: Set<string>, expiresAt, settled }
 const activePoolBets = new Map();
-
-// Deleted message store for /snipe (past 5 hours)
-// channelId -> Array<{ authorTag, authorId, content, attachments, deletedAt, messageId }>
 const snipeStore = new Map();
 
-// ==========================================
-// ROLES & CONTROL PERMISSIONS
-// ==========================================
 const ALLOWED_STAFF_ROLES = [
   'co owner',
   'owner',
@@ -355,9 +334,6 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// ==========================================
-// ECONOMY, LUCK, LOANS & GAMBLING BLACKLIST HELPERS
-// ==========================================
 function getUserEconomy(userId) {
   if (!persistedState.economy[userId] || typeof persistedState.economy[userId] !== 'object') {
     persistedState.economy[userId] = {
@@ -374,7 +350,6 @@ function getUserEconomy(userId) {
   if (typeof entry.lastDaily !== 'number') {
     entry.lastDaily = 0;
   }
-  // Backward compatibility with previous boolean infiniteLuck field
   if (!entry.luck || typeof entry.luck !== 'object') {
     if (entry.infiniteLuck === true) {
       entry.luck = { mode: 'infinite', label: 'INFINITE' };
@@ -412,7 +387,7 @@ function getUserLuck(userId) {
 function setUserLuck(userId, luckObj) {
   const acc = getUserEconomy(userId);
   acc.luck = luckObj;
-  acc.infiniteLuck = luckObj && luckObj.mode === 'infinite';
+  acc.infiniteLuck = Boolean(luckObj && luckObj.mode === 'infinite');
   saveState();
   return acc.luck;
 }
@@ -651,9 +626,6 @@ async function settlePoolBet(interaction, poolId) {
   }
 }
 
-// ==========================================
-// SNIPE HELPERS (5 HOURS)
-// ==========================================
 function pruneExpiredSnipes(channelId, now = Date.now()) {
   const list = snipeStore.get(channelId);
   if (!list) return [];
@@ -703,9 +675,6 @@ function formatTimeAgo(msAgo) {
   return `${secs}s`;
 }
 
-// ==========================================
-// YOUTUBE MONITOR (EVERY 10s, NO DUPLICATES)
-// ==========================================
 function getGuildVideoConfig(guildId) {
   if (!persistedState.videoConfigs[guildId]) {
     persistedState.videoConfigs[guildId] = {
@@ -958,9 +927,6 @@ function startVideoWatcher10s() {
   }, 10 * 1000);
 }
 
-// ==========================================
-// REACTION ROLES ("🎉 = @announcement🎉", "👀 = @sneak peaks👀", "🥹 = @OG🥹")
-// ==========================================
 function getEmojiKey(emoji) {
   const match = String(emoji || '').match(/^<a?:\w+:(\d+)>$/);
   return match ? match[1] : String(emoji || '').trim();
@@ -1082,9 +1048,6 @@ function buildReactionRolesModal(mode, defaults = {}) {
   return modal;
 }
 
-// ==========================================
-// FORTNITE THE END (1,000+ EMOJIS) & TUNGTUNG
-// ==========================================
 function emojiGrid(rows, cols, palette) {
   const lines = [];
   for (let r = 0; r < rows; r++) {
@@ -1128,9 +1091,6 @@ const TUNGTUNG_VARIATIONS = [
   'what if you tung tung took a tactical mute right now?'
 ];
 
-// ==========================================
-// FUN COMMAND LINES
-// ==========================================
 const ROAST_LINES = [
   'has Wi-Fi powered by a potato plugged into a toaster.',
   'loads so slowly even the ping tells them to take their time.',
@@ -1165,9 +1125,6 @@ const FORTUNE_LINES = [
   'A great laugh in chat is headed your way today.'
 ];
 
-// ==========================================
-// SLASH COMMANDS (GUILD + USER INSTALL)
-// ==========================================
 function applyInstallContexts(builder, allowExternal) {
   if (allowExternal) {
     return builder
@@ -1290,7 +1247,6 @@ const commandBuilders = [
     false
   ),
 
-  // SNIPE (LAST 5 HOURS)
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('snipe')
@@ -1305,7 +1261,6 @@ const commandBuilders = [
     false
   ),
 
-  // GAMBLING & LOANS
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('balance')
@@ -1436,7 +1391,6 @@ const commandBuilders = [
 
   ...extraGambleBuilders,
 
-  // 5 FUN COMMANDS (FOR EVERYONE)
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('roast')
@@ -1487,7 +1441,6 @@ const commandBuilders = [
     USER_INSTALL_ALLOWED_COMMANDS.has('fortune')
   ),
 
-  // 5 OP COMMANDS + OOCOINADD (RESTRICTED)
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('opannounce')
@@ -1574,7 +1527,6 @@ const commandBuilders = [
     false
   ),
 
-  // EXISTING COMMANDS
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('nuke')
@@ -1662,9 +1614,6 @@ client.once('ready', async () => {
   }
 });
 
-// ==========================================
-// SNIPE LISTENERS (5 HOURS)
-// ==========================================
 client.on('messageDelete', (message) => {
   recordSnipedMessage(message, Date.now());
 });
@@ -1676,9 +1625,6 @@ client.on('messageDeleteBulk', (messages) => {
   }
 });
 
-// ==========================================
-// AUTO-ROLE ON JOIN (/instaroleadd)
-// ==========================================
 client.on('guildMemberAdd', async (member) => {
   if (!member || !member.guild) return;
   const roleId = persistedState.autoRoles[member.guild.id];
@@ -1692,9 +1638,6 @@ client.on('guildMemberAdd', async (member) => {
   await member.roles.add(role, 'Auto-role configured via /instaroleadd').catch(() => {});
 });
 
-// ==========================================
-// REACTION ROLES: ADD & REMOVE ROLES ON REACTION
-// ==========================================
 client.on('messageReactionAdd', async (reaction, user) => {
   if (user.bot) return;
   if (reaction.partial) await reaction.fetch().catch(() => null);
@@ -1729,9 +1672,6 @@ client.on('messageReactionRemove', async (reaction, user) => {
   if (member) await member.roles.remove(mapping.roleId).catch(() => {});
 });
 
-// ==========================================
-// INTERACTIONS (SLASH COMMANDS, MODALS, BUTTONS)
-// ==========================================
 client.on('interactionCreate', async (interaction) => {
   processLoansTick(Date.now());
 
@@ -1758,9 +1698,6 @@ client.on('interactionCreate', async (interaction) => {
       });
     }
 
-    // ==========================================
-    // EXCLUSIVE GODMODE & /give luck COMMANDS
-    // ==========================================
     if (cmd === 'godmode') {
       if (!isPrimaryController(actorMember, interaction.user.id)) {
         return interaction.reply({
@@ -1795,7 +1732,7 @@ client.on('interactionCreate', async (interaction) => {
         const parsedLuck = parseLuckInput(rawLuck);
         if (!parsedLuck) {
           return interaction.reply({
-            content: '❌ Valor inválido. Usa un número del **1** al **100** o escribe **"infinito"**. ',
+            content: '❌ Valor inválido. Usa un número del **1** al **100** o escribe **"infinito"**.',
             ephemeral: true
           });
         }
@@ -1808,9 +1745,6 @@ client.on('interactionCreate', async (interaction) => {
       }
     }
 
-    // ==========================================
-    // 5 FUN COMMANDS (FOR EVERYONE)
-    // ==========================================
     if (cmd === 'roast') {
       const target = interaction.options.getUser('user') || interaction.user;
       const line = ROAST_LINES[Math.floor(Math.random() * ROAST_LINES.length)];
@@ -1850,9 +1784,6 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply({ content: `🥠 **Fortune Cookie:** *"${f}"*` });
     }
 
-    // ==========================================
-    // GAMBLING, DUEL, TRANSFER, POOLBET, LOANS & 50 UNIQUE GAMES
-    // ==========================================
     const checkGamblingBan = () => {
       const ban = getActiveGamblingBan(interaction.user.id, Date.now());
       if (ban) {
@@ -2291,9 +2222,6 @@ client.on('interactionCreate', async (interaction) => {
       return;
     }
 
-    // ==========================================
-    // SNIPE (PAST 5 HOURS)
-    // ==========================================
     if (cmd === 'snipe') {
       const count = interaction.options.getInteger('amount') || 1;
       const now = Date.now();
@@ -2328,9 +2256,6 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.reply({ embeds: [embed] });
     }
 
-    // ==========================================
-    // PERMISSIONS & OP COMMANDS
-    // ==========================================
     if (cmd === 'givecommandspermission') {
       if (!isPrimaryController(actorMember, interaction.user.id)) {
         return interaction.reply({
