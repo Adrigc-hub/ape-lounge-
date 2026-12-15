@@ -194,13 +194,15 @@ function setGodMode(userId, enabled) {
   return acc.godMode;
 }
 
+// 100% harder to win: cuts base win chance in half (e.g., 0.50 -> 0.25)
 function rollWin(userId, baseChance) {
   if (isGodMode(userId)) return true;
   const luck = getLuckPercent(userId);
   if (typeof luck === 'number') {
     return Math.random() * 100 < luck;
   }
-  return Math.random() < baseChance;
+  const harderChance = Math.max(0.01, baseChance * 0.5);
+  return Math.random() < harderChance;
 }
 
 async function assignBlacklistRoleInGuilds(userId, reason = 'Unpaid loan after 1 hour') {
@@ -862,6 +864,87 @@ const commandBuilders = [
     .setDescription('Roll a die and bet coins (roll 4, 5, or 6 to win)')
     .addIntegerOption((opt) => opt.setName('amount').setDescription('Amount to bet').setRequired(true).setMinValue(1)),
   new SlashCommandBuilder()
+    .setName('roulette')
+    .setDescription('Bet on red, black (2x) or green (10x)')
+    .addIntegerOption((opt) => opt.setName('amount').setDescription('Amount to bet').setRequired(true).setMinValue(1))
+    .addStringOption((opt) =>
+      opt
+        .setName('color')
+        .setDescription('Choose color')
+        .setRequired(true)
+        .addChoices(
+          { name: 'Red (2x)', value: 'red' },
+          { name: 'Black (2x)', value: 'black' },
+          { name: 'Green (10x)', value: 'green' }
+        )
+    ),
+  new SlashCommandBuilder()
+    .setName('crash')
+    .setDescription('Bet on a target multiplier (1.2x to 5.0x)')
+    .addIntegerOption((opt) => opt.setName('amount').setDescription('Amount to bet').setRequired(true).setMinValue(1))
+    .addNumberOption((opt) =>
+      opt.setName('multiplier').setDescription('Target multiplier (1.2 - 5.0)').setRequired(true).setMinValue(1.2).setMaxValue(5.0)
+    ),
+  new SlashCommandBuilder()
+    .setName('blackjack')
+    .setDescription('Play a quick hand of Blackjack (2x)')
+    .addIntegerOption((opt) => opt.setName('amount').setDescription('Amount to bet').setRequired(true).setMinValue(1)),
+  new SlashCommandBuilder()
+    .setName('highlow')
+    .setDescription('Guess if the next number (1-100) is higher or lower than 50 (2x)')
+    .addIntegerOption((opt) => opt.setName('amount').setDescription('Amount to bet').setRequired(true).setMinValue(1))
+    .addStringOption((opt) =>
+      opt
+        .setName('guess')
+        .setDescription('Higher or Lower')
+        .setRequired(true)
+        .addChoices({ name: 'Higher (>50)', value: 'higher' }, { name: 'Lower (<50)', value: 'lower' })
+    ),
+  new SlashCommandBuilder()
+    .setName('mines')
+    .setDescription('Pick a safe tile out of 5 (2x)')
+    .addIntegerOption((opt) => opt.setName('amount').setDescription('Amount to bet').setRequired(true).setMinValue(1))
+    .addIntegerOption((opt) =>
+      opt.setName('tile').setDescription('Tile number (1 to 5)').setRequired(true).setMinValue(1).setMaxValue(5)
+    ),
+  new SlashCommandBuilder()
+    .setName('tower')
+    .setDescription('Climb a tower floor (1 to 4) without hitting the trap (2.5x)')
+    .addIntegerOption((opt) => opt.setName('amount').setDescription('Amount to bet').setRequired(true).setMinValue(1))
+    .addIntegerOption((opt) =>
+      opt.setName('door').setDescription('Door (1 to 4)').setRequired(true).setMinValue(1).setMaxValue(4)
+    ),
+  new SlashCommandBuilder()
+    .setName('wheel')
+    .setDescription('Spin the prize wheel')
+    .addIntegerOption((opt) => opt.setName('amount').setDescription('Amount to bet').setRequired(true).setMinValue(1)),
+  new SlashCommandBuilder()
+    .setName('scratch')
+    .setDescription('Scratch a card to match 3 symbols (3x)')
+    .addIntegerOption((opt) => opt.setName('amount').setDescription('Amount to bet').setRequired(true).setMinValue(1)),
+  new SlashCommandBuilder()
+    .setName('rps')
+    .setDescription('Rock Paper Scissors against the bot (2x)')
+    .addIntegerOption((opt) => opt.setName('amount').setDescription('Amount to bet').setRequired(true).setMinValue(1))
+    .addStringOption((opt) =>
+      opt
+        .setName('choice')
+        .setDescription('Rock, Paper, or Scissors')
+        .setRequired(true)
+        .addChoices(
+          { name: 'Rock', value: 'rock' },
+          { name: 'Paper', value: 'paper' },
+          { name: 'Scissors', value: 'scissors' }
+        )
+    ),
+  new SlashCommandBuilder()
+    .setName('limbo')
+    .setDescription('Bet on a Limbo multiplier (1.5x to 10.0x)')
+    .addIntegerOption((opt) => opt.setName('amount').setDescription('Amount to bet').setRequired(true).setMinValue(1))
+    .addNumberOption((opt) =>
+      opt.setName('target').setDescription('Target multiplier (1.5 - 10.0)').setRequired(true).setMinValue(1.5).setMaxValue(10.0)
+    ),
+  new SlashCommandBuilder()
     .setName('duel')
     .setDescription('Challenge another user to a 1v1 coin bet')
     .addUserOption((opt) => opt.setName('user').setDescription('User to bet against').setRequired(true))
@@ -1140,7 +1223,7 @@ client.on('interactionCreate', async (interaction) => {
       const nextBal = addUserBalance(interaction.user.id, won ? amount : -amount);
       return interaction.reply({
         content: won
-          ? `🪙 It landed on **${result === 'heads' ? 'Heads' : 'Tails'}**! You won **+${amount.toLocaleString()}** coins. Balance: **${nextBal.toLocaleString()}**.`
+          ? `🪙 It landed on **${result === 'heads' ? 'Heads' : 'Tails'}**! You won **+${amount.toLocaleString()}** coins (net). Balance: **${nextBal.toLocaleString()}**.`
           : `🪙 It landed on **${result === 'heads' ? 'Heads' : 'Tails'}**... You lost **-${amount.toLocaleString()}** coins. Balance: **${nextBal.toLocaleString()}**.`
       });
     }
@@ -1169,16 +1252,18 @@ client.on('interactionCreate', async (interaction) => {
         r3 = '🍋';
       }
 
-      let payout = 0;
+      let totalReturn = 0;
       let outcomeText = `You lost **-${amount.toLocaleString()}** coins.`;
       if (r1 === r2 && r2 === r3) {
-        payout = amount * 4;
-        outcomeText = `🎉 **TRIPLE JACKPOT!** You won **+${payout.toLocaleString()}** coins.`;
+        totalReturn = amount * 4;
+        const netProfit = totalReturn - amount;
+        outcomeText = `🎉 **TRIPLE JACKPOT!** Total return **${totalReturn.toLocaleString()}** (**+${netProfit.toLocaleString()}** net profit).`;
       } else if (r1 === r2 || r2 === r3 || r1 === r3) {
-        payout = Math.max(1, Math.floor(amount * 1.5));
-        outcomeText = `✨ **PAIR WIN!** You won **+${payout.toLocaleString()}** coins.`;
+        totalReturn = Math.max(amount, Math.floor(amount * 1.5));
+        const netProfit = totalReturn - amount;
+        outcomeText = `✨ **PAIR WIN!** Total return **${totalReturn.toLocaleString()}** (**+${netProfit.toLocaleString()}** net profit).`;
       }
-      const nextBal = addUserBalance(interaction.user.id, payout - amount);
+      const nextBal = addUserBalance(interaction.user.id, totalReturn - amount);
       return interaction.reply({ content: `🎰 [ ${r1} | ${r2} | ${r3} ]\n${outcomeText} Current balance: **${nextBal.toLocaleString()}**.` });
     }
 
@@ -1196,10 +1281,213 @@ client.on('interactionCreate', async (interaction) => {
       if (roll >= 4) {
         const win = roll === 6 ? amount * 2 : amount;
         const nextBal = addUserBalance(interaction.user.id, win);
-        return interaction.reply({ content: `🎲 You rolled **${roll}**! You won **+${win.toLocaleString()}** coins. Balance: **${nextBal.toLocaleString()}**.` });
+        return interaction.reply({ content: `🎲 You rolled **${roll}**! You won **+${win.toLocaleString()}** coins (net). Balance: **${nextBal.toLocaleString()}**.` });
       }
       const nextBal = addUserBalance(interaction.user.id, -amount);
       return interaction.reply({ content: `🎲 You rolled **${roll}**... You lost **-${amount.toLocaleString()}** coins. Balance: **${nextBal.toLocaleString()}**.` });
+    }
+
+    if (cmd === 'roulette') {
+      const banMsg = checkGamblingBan();
+      if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
+      const amount = interaction.options.getInteger('amount');
+      const color = interaction.options.getString('color');
+      const bal = getBalance(interaction.user.id);
+      if (amount > bal) {
+        return interaction.reply({ content: `❌ Not enough coins. Your balance is **${bal.toLocaleString()}**.`, ephemeral: true });
+      }
+      const baseChance = color === 'green' ? 0.08 : 0.48;
+      const won = rollWin(interaction.user.id, baseChance);
+      const landed = won ? color : color === 'red' ? 'black' : 'red';
+      const emoji = landed === 'red' ? '🔴' : landed === 'black' ? '⚫' : '🟢';
+      if (won) {
+        const profit = color === 'green' ? amount * 9 : amount;
+        const nextBal = addUserBalance(interaction.user.id, profit);
+        return interaction.reply({ content: `🎡 Landed on ${emoji} **${landed.toUpperCase()}**! You won **+${profit.toLocaleString()}** coins (net). Balance: **${nextBal.toLocaleString()}**.` });
+      }
+      const nextBal = addUserBalance(interaction.user.id, -amount);
+      return interaction.reply({ content: `🎡 Landed on ${emoji} **${landed.toUpperCase()}**... You lost **-${amount.toLocaleString()}** coins. Balance: **${nextBal.toLocaleString()}**.` });
+    }
+
+    if (cmd === 'crash') {
+      const banMsg = checkGamblingBan();
+      if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
+      const amount = interaction.options.getInteger('amount');
+      const target = interaction.options.getNumber('multiplier');
+      const bal = getBalance(interaction.user.id);
+      if (amount > bal) {
+        return interaction.reply({ content: `❌ Not enough coins. Your balance is **${bal.toLocaleString()}**.`, ephemeral: true });
+      }
+      const baseChance = Math.max(0.12, Math.min(0.75, 0.9 / target));
+      const won = rollWin(interaction.user.id, baseChance);
+      if (won) {
+        const profit = Math.max(1, Math.floor(amount * (target - 1)));
+        const nextBal = addUserBalance(interaction.user.id, profit);
+        return interaction.reply({ content: `🚀 Cashed out at **${target.toFixed(1)}x**! You won **+${profit.toLocaleString()}** coins (net). Balance: **${nextBal.toLocaleString()}**.` });
+      }
+      const crashAt = Math.max(1.0, Number((target - 0.3 - Math.random() * 0.7).toFixed(1)));
+      const nextBal = addUserBalance(interaction.user.id, -amount);
+      return interaction.reply({ content: `💥 Crashed at **${crashAt.toFixed(1)}x** (target **${target.toFixed(1)}x**). You lost **-${amount.toLocaleString()}** coins. Balance: **${nextBal.toLocaleString()}**.` });
+    }
+
+    if (cmd === 'blackjack') {
+      const banMsg = checkGamblingBan();
+      if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
+      const amount = interaction.options.getInteger('amount');
+      const bal = getBalance(interaction.user.id);
+      if (amount > bal) {
+        return interaction.reply({ content: `❌ Not enough coins. Your balance is **${bal.toLocaleString()}**.`, ephemeral: true });
+      }
+      const won = rollWin(interaction.user.id, 0.48);
+      const playerScore = won ? 21 : Math.floor(Math.random() * 6) + 12;
+      const dealerScore = won ? 19 : 20;
+      if (won) {
+        const nextBal = addUserBalance(interaction.user.id, amount);
+        return interaction.reply({ content: `🃏 You: **${playerScore}** vs Dealer: **${dealerScore}** — You won **+${amount.toLocaleString()}** coins (net)! Balance: **${nextBal.toLocaleString()}**.` });
+      }
+      const nextBal = addUserBalance(interaction.user.id, -amount);
+      return interaction.reply({ content: `🃏 You: **${playerScore}** vs Dealer: **${dealerScore}** — You lost **-${amount.toLocaleString()}** coins. Balance: **${nextBal.toLocaleString()}**.` });
+    }
+
+    if (cmd === 'highlow') {
+      const banMsg = checkGamblingBan();
+      if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
+      const amount = interaction.options.getInteger('amount');
+      const guess = interaction.options.getString('guess');
+      const bal = getBalance(interaction.user.id);
+      if (amount > bal) {
+        return interaction.reply({ content: `❌ Not enough coins. Your balance is **${bal.toLocaleString()}**.`, ephemeral: true });
+      }
+      const won = rollWin(interaction.user.id, 0.49);
+      const num = won
+        ? guess === 'higher'
+          ? Math.floor(Math.random() * 49) + 52
+          : Math.floor(Math.random() * 49) + 1
+        : guess === 'higher'
+          ? Math.floor(Math.random() * 50) + 1
+          : Math.floor(Math.random() * 50) + 51;
+      if (won) {
+        const nextBal = addUserBalance(interaction.user.id, amount);
+        return interaction.reply({ content: `📈 Number was **${num}** (${guess.toUpperCase()})! You won **+${amount.toLocaleString()}** coins (net). Balance: **${nextBal.toLocaleString()}**.` });
+      }
+      const nextBal = addUserBalance(interaction.user.id, -amount);
+      return interaction.reply({ content: `📉 Number was **${num}**... You lost **-${amount.toLocaleString()}** coins. Balance: **${nextBal.toLocaleString()}**.` });
+    }
+
+    if (cmd === 'mines') {
+      const banMsg = checkGamblingBan();
+      if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
+      const amount = interaction.options.getInteger('amount');
+      const tile = interaction.options.getInteger('tile');
+      const bal = getBalance(interaction.user.id);
+      if (amount > bal) {
+        return interaction.reply({ content: `❌ Not enough coins. Your balance is **${bal.toLocaleString()}**.`, ephemeral: true });
+      }
+      const won = rollWin(interaction.user.id, 0.5);
+      if (won) {
+        const nextBal = addUserBalance(interaction.user.id, amount);
+        return interaction.reply({ content: `💎 Tile **#${tile}** was safe! You won **+${amount.toLocaleString()}** coins (net). Balance: **${nextBal.toLocaleString()}**.` });
+      }
+      const nextBal = addUserBalance(interaction.user.id, -amount);
+      return interaction.reply({ content: `💣 Tile **#${tile}** had a mine! You lost **-${amount.toLocaleString()}** coins. Balance: **${nextBal.toLocaleString()}**.` });
+    }
+
+    if (cmd === 'tower') {
+      const banMsg = checkGamblingBan();
+      if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
+      const amount = interaction.options.getInteger('amount');
+      const door = interaction.options.getInteger('door');
+      const bal = getBalance(interaction.user.id);
+      if (amount > bal) {
+        return interaction.reply({ content: `❌ Not enough coins. Your balance is **${bal.toLocaleString()}**.`, ephemeral: true });
+      }
+      const won = rollWin(interaction.user.id, 0.45);
+      if (won) {
+        const profit = Math.max(1, Math.floor(amount * 1.5));
+        const nextBal = addUserBalance(interaction.user.id, profit);
+        return interaction.reply({ content: `🏰 Door **#${door}** opened to the next floor! You won **+${profit.toLocaleString()}** coins (net). Balance: **${nextBal.toLocaleString()}**.` });
+      }
+      const nextBal = addUserBalance(interaction.user.id, -amount);
+      return interaction.reply({ content: `🪤 Door **#${door}** was a trap! You lost **-${amount.toLocaleString()}** coins. Balance: **${nextBal.toLocaleString()}**.` });
+    }
+
+    if (cmd === 'wheel') {
+      const banMsg = checkGamblingBan();
+      if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
+      const amount = interaction.options.getInteger('amount');
+      const bal = getBalance(interaction.user.id);
+      if (amount > bal) {
+        return interaction.reply({ content: `❌ Not enough coins. Your balance is **${bal.toLocaleString()}**.`, ephemeral: true });
+      }
+      const won = rollWin(interaction.user.id, 0.4);
+      if (won) {
+        const mult = Math.random() < 0.25 ? 5 : 2;
+        const profit = amount * (mult - 1);
+        const nextBal = addUserBalance(interaction.user.id, profit);
+        return interaction.reply({ content: `🎡 Wheel stopped on **${mult}x**! You won **+${profit.toLocaleString()}** coins (net). Balance: **${nextBal.toLocaleString()}**.` });
+      }
+      const nextBal = addUserBalance(interaction.user.id, -amount);
+      return interaction.reply({ content: `🎡 Wheel stopped on **0x**... You lost **-${amount.toLocaleString()}** coins. Balance: **${nextBal.toLocaleString()}**.` });
+    }
+
+    if (cmd === 'scratch') {
+      const banMsg = checkGamblingBan();
+      if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
+      const amount = interaction.options.getInteger('amount');
+      const bal = getBalance(interaction.user.id);
+      if (amount > bal) {
+        return interaction.reply({ content: `❌ Not enough coins. Your balance is **${bal.toLocaleString()}**.`, ephemeral: true });
+      }
+      const won = rollWin(interaction.user.id, 0.3);
+      if (won) {
+        const profit = amount * 2;
+        const nextBal = addUserBalance(interaction.user.id, profit);
+        return interaction.reply({ content: `🎟️ [ ⭐ | ⭐ | ⭐ ] 3 matching stars! You won **+${profit.toLocaleString()}** coins (net). Balance: **${nextBal.toLocaleString()}**.` });
+      }
+      const nextBal = addUserBalance(interaction.user.id, -amount);
+      return interaction.reply({ content: `🎟️ [ ⭐ | ❄️ | 🔔 ] No match... You lost **-${amount.toLocaleString()}** coins. Balance: **${nextBal.toLocaleString()}**.` });
+    }
+
+    if (cmd === 'rps') {
+      const banMsg = checkGamblingBan();
+      if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
+      const amount = interaction.options.getInteger('amount');
+      const choice = interaction.options.getString('choice');
+      const bal = getBalance(interaction.user.id);
+      if (amount > bal) {
+        return interaction.reply({ content: `❌ Not enough coins. Your balance is **${bal.toLocaleString()}**.`, ephemeral: true });
+      }
+      const beats = { rock: 'scissors', paper: 'rock', scissors: 'paper' };
+      const losesTo = { rock: 'paper', paper: 'scissors', scissors: 'rock' };
+      const won = rollWin(interaction.user.id, 0.34);
+      const botPick = won ? beats[choice] : losesTo[choice];
+      if (won) {
+        const nextBal = addUserBalance(interaction.user.id, amount);
+        return interaction.reply({ content: `✊ You chose **${choice}**, bot chose **${botPick}** — You won **+${amount.toLocaleString()}** coins (net)! Balance: **${nextBal.toLocaleString()}**.` });
+      }
+      const nextBal = addUserBalance(interaction.user.id, -amount);
+      return interaction.reply({ content: `✊ You chose **${choice}**, bot chose **${botPick}** — You lost **-${amount.toLocaleString()}** coins. Balance: **${nextBal.toLocaleString()}**.` });
+    }
+
+    if (cmd === 'limbo') {
+      const banMsg = checkGamblingBan();
+      if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
+      const amount = interaction.options.getInteger('amount');
+      const target = interaction.options.getNumber('target');
+      const bal = getBalance(interaction.user.id);
+      if (amount > bal) {
+        return interaction.reply({ content: `❌ Not enough coins. Your balance is **${bal.toLocaleString()}**.`, ephemeral: true });
+      }
+      const baseChance = Math.max(0.08, Math.min(0.6, 0.85 / target));
+      const won = rollWin(interaction.user.id, baseChance);
+      if (won) {
+        const profit = Math.max(1, Math.floor(amount * (target - 1)));
+        const nextBal = addUserBalance(interaction.user.id, profit);
+        return interaction.reply({ content: `🎯 Limbo hit **${target.toFixed(1)}x**! You won **+${profit.toLocaleString()}** coins (net). Balance: **${nextBal.toLocaleString()}**.` });
+      }
+      const rolled = Math.max(1.0, Number((target * (0.4 + Math.random() * 0.5)).toFixed(2)));
+      const nextBal = addUserBalance(interaction.user.id, -amount);
+      return interaction.reply({ content: `🎯 Limbo stopped at **${rolled.toFixed(2)}x** (needed **${target.toFixed(1)}x**). You lost **-${amount.toLocaleString()}** coins. Balance: **${nextBal.toLocaleString()}**.` });
     }
 
     if (cmd === 'duel') {
