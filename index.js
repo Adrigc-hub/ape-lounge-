@@ -28,6 +28,7 @@ if (!TOKEN || !CLIENT_ID) {
 }
 
 const DATA_FILE = path.join(__dirname, 'bot_data.json');
+const ECONOMY_BACKUP_FILE = path.join(__dirname, 'economy_backup.json');
 const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
 const STARTING_BALANCE = 1000;
 const DAILY_REWARD = 500;
@@ -47,36 +48,66 @@ function createDefaultState() {
     autoRoles: {},
     economy: {},
     loans: {},
-    gamblingBlacklist: {}
+    gamblingBlacklist: {},
+    managedRoles: {}
   };
 }
 
+function loadBackupEconomy() {
+  try {
+    if (fs.existsSync(ECONOMY_BACKUP_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(ECONOMY_BACKUP_FILE, 'utf8'));
+      if (raw && typeof raw === 'object') return raw;
+    }
+  } catch (err) {
+    console.error('Error loading economy_backup.json:', err);
+  }
+  return {};
+}
+
 function loadState() {
+  const backupEcon = loadBackupEconomy();
   try {
     if (fs.existsSync(DATA_FILE)) {
       const raw = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+      const mergedEconomy = {
+        ...backupEcon,
+        ...(raw.economy && typeof raw.economy === 'object' ? raw.economy : {})
+      };
       return {
         grantedUsers: Array.isArray(raw.grantedUsers) ? raw.grantedUsers : [],
         videoConfigs: raw.videoConfigs && typeof raw.videoConfigs === 'object' ? raw.videoConfigs : {},
         reactionPanels: raw.reactionPanels && typeof raw.reactionPanels === 'object' ? raw.reactionPanels : {},
         autoRoles: raw.autoRoles && typeof raw.autoRoles === 'object' ? raw.autoRoles : {},
-        economy: raw.economy && typeof raw.economy === 'object' ? raw.economy : {},
+        economy: mergedEconomy,
         loans: raw.loans && typeof raw.loans === 'object' ? raw.loans : {},
         gamblingBlacklist:
-          raw.gamblingBlacklist && typeof raw.gamblingBlacklist === 'object' ? raw.gamblingBlacklist : {}
+          raw.gamblingBlacklist && typeof raw.gamblingBlacklist === 'object' ? raw.gamblingBlacklist : {},
+        managedRoles: raw.managedRoles && typeof raw.managedRoles === 'object' ? raw.managedRoles : {}
       };
     }
   } catch (err) {
     console.error('Error loading bot_data.json:', err);
   }
-  return createDefaultState();
+  const def = createDefaultState();
+  def.economy = backupEcon;
+  return def;
 }
 
 const persistedState = loadState();
 
+function saveEconomyBackup() {
+  try {
+    fs.writeFileSync(ECONOMY_BACKUP_FILE, JSON.stringify(persistedState.economy, null, 2), 'utf8');
+  } catch (err) {
+    console.error('Error saving economy_backup.json:', err);
+  }
+}
+
 function saveState() {
   try {
     fs.writeFileSync(DATA_FILE, JSON.stringify(persistedState, null, 2), 'utf8');
+    saveEconomyBackup();
   } catch (err) {
     console.error('Error saving bot_data.json:', err);
   }
@@ -131,6 +162,15 @@ function isStaff(member) {
 function canUseRestrictedCommands(member, userId) {
   if (grantedCommandUsers.has(userId)) return true;
   return isStaff(member);
+}
+
+// Checks if member has the target role or a role strictly higher in hierarchy
+function canModifyProtectedRole(member, targetRole) {
+  if (!member || !targetRole) return false;
+  if (!member.roles || !member.roles.cache) return false;
+  const hasExact = member.roles.cache.has(targetRole.id);
+  const hasHigher = member.roles.highest && member.roles.highest.position > targetRole.position;
+  return hasExact || hasHigher;
 }
 
 function sleep(ms) {
@@ -229,7 +269,7 @@ async function assignBlacklistRoleInGuilds(userId, reason = 'Unpaid loan after 1
   }
 }
 
-async function removeBlacklistRoleInGuilds(userId, reason = 'Gambling ban expired') {
+async function removeBlacklistRoleInGuilds(userId, reason = 'Gambling ban lifted') {
   for (const guild of client.guilds.cache.values()) {
     try {
       const me = guild.members.me || (await guild.members.fetchMe().catch(() => null));
@@ -254,7 +294,7 @@ function getActiveGamblingBan(userId, now = Date.now()) {
   if (now >= entry.expiresAt) {
     delete persistedState.gamblingBlacklist[userId];
     saveState();
-    removeBlacklistRoleInGuilds(userId).catch(() => {});
+    removeBlacklistRoleInGuilds(userId, 'Gambling ban expired').catch(() => {});
     return null;
   }
   return entry;
@@ -304,7 +344,7 @@ function processLoansTick(now = Date.now()) {
     if (!ban || typeof ban.expiresAt !== 'number' || now >= ban.expiresAt) {
       delete persistedState.gamblingBlacklist[userId];
       changed = true;
-      removeBlacklistRoleInGuilds(userId).catch(() => {});
+      removeBlacklistRoleInGuilds(userId, 'Gambling ban expired').catch(() => {});
     }
   }
 
@@ -810,6 +850,21 @@ const commandBuilders = [
     ),
   new SlashCommandBuilder().setName('godmode').setDescription('[Staff] Toggle God Mode'),
   new SlashCommandBuilder()
+    .setName('unblacklist')
+    .setDescription('[Staff] Remove gambling blacklist from a user')
+    .addUserOption((opt) => opt.setName('user').setDescription('User to unblacklist').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('role')
+    .setDescription('Role management commands')
+    .addSubcommand((sub) =>
+      sub
+        .setName('create')
+        .setDescription('Create a role and lock edits to users with this role or higher')
+        .addStringOption((opt) => opt.setName('name').setDescription('Role name').setRequired(true))
+        .addStringOption((opt) => opt.setName('color').setDescription('Hex color e.g. #ff5500 (optional)'))
+        .addIntegerOption((opt) => opt.setName('position').setDescription('Target position (optional)').setMinValue(1))
+    ),
+  new SlashCommandBuilder()
     .setName('reaction_roles')
     .setDescription('Create a Reaction Roles panel using a template (title, description, roles)'),
   new SlashCommandBuilder()
@@ -1046,6 +1101,42 @@ client.on('guildMemberAdd', async (member) => {
   if (role) await member.roles.add(role, 'Auto-role configured via /instaroleadd').catch(() => {});
 });
 
+// Integration guard: blocks edits/updates to protected roles for users without the role or below it
+client.on('roleUpdate', async (oldRole, newRole) => {
+  const guild = newRole.guild;
+  const protectedInfo = persistedState.managedRoles[newRole.id];
+  if (!protectedInfo || protectedInfo.guildId !== guild.id) return;
+
+  try {
+    const auditLogs = await guild.fetchAuditLogs({ limit: 5 }).catch(() => null);
+    const entry = auditLogs?.entries.find(
+      (e) => e.targetId === newRole.id && Date.now() - e.createdTimestamp < 10000
+    );
+    if (!entry || !entry.executorId || entry.executorId === client.user.id) return;
+
+    const executorMember = await fetchFreshMember(guild, entry.executorId);
+    if (!executorMember) return;
+
+    if (!canModifyProtectedRole(executorMember, newRole)) {
+      await newRole
+        .edit({
+          name: oldRole.name,
+          color: oldRole.color,
+          hoist: oldRole.hoist,
+          mentionable: oldRole.mentionable,
+          permissions: oldRole.permissions,
+          reason: 'Blocked: user does not have this role or a higher role'
+        })
+        .catch(() => {});
+      if (oldRole.position !== newRole.position) {
+        await newRole.setPosition(oldRole.position).catch(() => {});
+      }
+    }
+  } catch {
+    // Ignore audit/revert errors
+  }
+});
+
 client.on('messageReactionAdd', async (reaction, user) => {
   if (user.bot) return;
   if (reaction.partial) await reaction.fetch().catch(() => null);
@@ -1107,6 +1198,74 @@ client.on('interactionCreate', async (interaction) => {
         content: `⚡ God Mode ${next ? '**ENABLED**' : '**DISABLED**'} for ${interaction.user}.`,
         ephemeral: true
       });
+    }
+
+    if (cmd === 'unblacklist') {
+      if (!isStaff(actorMember)) {
+        return interaction.reply({ content: '🚫 Solo staff puede usar `/unblacklist`.', ephemeral: true });
+      }
+      const targetUser = interaction.options.getUser('user');
+      delete persistedState.gamblingBlacklist[targetUser.id];
+      saveState();
+      await removeBlacklistRoleInGuilds(targetUser.id, `Unblacklisted by ${interaction.user.tag}`);
+      return interaction.reply({
+        content: `✅ **${targetUser.tag}** ha sido quitado de la blacklist de apuestas.`,
+        ephemeral: true
+      });
+    }
+
+    if (cmd === 'role') {
+      const sub = interaction.options.getSubcommand();
+      if (sub === 'create') {
+        if (!isStaff(actorMember)) {
+          return interaction.reply({ content: '🚫 Solo staff puede usar `/role create`.', ephemeral: true });
+        }
+        if (!interaction.guild) {
+          return interaction.reply({ content: '❌ Este comando solo funciona dentro de un servidor.', ephemeral: true });
+        }
+        const me = interaction.guild.members.me || (await interaction.guild.members.fetchMe().catch(() => null));
+        if (!me || !me.permissions.has(PermissionFlagsBits.ManageRoles)) {
+          return interaction.reply({ content: '❌ Necesito el permiso **Manage Roles** para crear roles.', ephemeral: true });
+        }
+
+        const roleName = interaction.options.getString('name').trim();
+        const colorRaw = interaction.options.getString('color')?.trim();
+        const desiredPos = interaction.options.getInteger('position');
+
+        const roleOptions = {
+          name: roleName,
+          reason: `Created via /role create by ${interaction.user.tag}`
+        };
+        if (colorRaw) {
+          roleOptions.color = colorRaw;
+        }
+
+        const createdRole = await interaction.guild.roles.create(roleOptions).catch(() => null);
+        if (!createdRole) {
+          return interaction.reply({ content: '❌ No se pudo crear el rol. Revisa el color o mis permisos.', ephemeral: true });
+        }
+
+        if (desiredPos) {
+          const maxSafePos = Math.max(1, me.roles.highest.position - 1);
+          const targetPos = Math.min(desiredPos, maxSafePos);
+          await createdRole.setPosition(targetPos).catch(() => {});
+        }
+
+        persistedState.managedRoles[createdRole.id] = {
+          guildId: interaction.guild.id,
+          roleId: createdRole.id,
+          createdBy: interaction.user.id,
+          createdAt: Date.now()
+        };
+        saveState();
+
+        return interaction.reply({
+          content:
+            `✅ Rol ${createdRole} creado.\n` +
+            `🔒 **Integración activa:** solo usuarios que tengan ${createdRole} o un rol superior pueden modificarlo (si no lo tienes o estás por debajo, el bot bloquea/revierte el cambio).`,
+          ephemeral: true
+        });
+      }
     }
 
     const checkGamblingBan = () => {
