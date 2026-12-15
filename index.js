@@ -29,6 +29,156 @@ if (!TOKEN || !CLIENT_ID) {
   process.exit(1);
 }
 
+// 1 Googolplex = 10^(10^100) using BigInt so precision & comparisons never overflow
+const GOOGOLPLEX = 10n ** (10n ** 100n);
+
+function toBigIntSafe(val, fallback = 0n) {
+  if (typeof val === 'bigint') return val >= 0n ? val : 0n;
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    return val >= 0 ? BigInt(Math.floor(val)) : 0n;
+  }
+  if (typeof val === 'string' && /^-?\d+$/.test(val.trim())) {
+    const parsed = BigInt(val.trim());
+    return parsed >= 0n ? parsed : 0n;
+  }
+  return fallback;
+}
+
+function formatCoins(bigVal) {
+  const v = toBigIntSafe(bigVal, 0n);
+  const str = v.toString();
+  if (str.length <= 21) {
+    return v.toLocaleString('en-US');
+  }
+  if (v >= GOOGOLPLEX) {
+    return '1 Googolplex (10^(10^100))' + (v > GOOGOLPLEX ? ` + ${str.length} digits` : '');
+  }
+  return `${str[0]}.${str.slice(1, 5)}e+${str.length - 1}`;
+}
+
+function parseAmountBigInt(rawInt) {
+  if (typeof rawInt === 'bigint') return rawInt > 0n ? rawInt : null;
+  if (typeof rawInt === 'number' && Number.isFinite(rawInt)) {
+    const floored = Math.floor(rawInt);
+    return floored > 0 ? BigInt(floored) : null;
+  }
+  if (typeof rawInt === 'string' && /^\d+$/.test(rawInt.trim())) {
+    const parsed = BigInt(rawInt.trim());
+    return parsed > 0n ? parsed : null;
+  }
+  return null;
+}
+
+function parseLuckInput(rawLuck) {
+  if (rawLuck === null || rawLuck === undefined) return null;
+  const clean = String(rawLuck).trim().toLowerCase();
+  if (!clean) return null;
+
+  if (
+    clean === 'infinito' ||
+    clean === 'infinite' ||
+    clean === 'inf' ||
+    clean === '∞' ||
+    clean === 'max'
+  ) {
+    return { mode: 'infinite', label: 'INFINITE' };
+  }
+
+  const normalizedNum = clean.replace('%', '').trim();
+  if (/^\d+(\.\d+)?$/.test(normalizedNum)) {
+    const num = Number(normalizedNum);
+    if (!Number.isFinite(num)) return null;
+    if (num > 100) {
+      return { mode: 'infinite', label: 'INFINITE' };
+    }
+    const clamped = Math.max(1, Math.min(100, Math.round(num)));
+    return { mode: 'percent', percent: clamped, label: `${clamped}%` };
+  }
+
+  return null;
+}
+
+function formatLuckDisplay(luckConfig) {
+  if (!luckConfig || typeof luckConfig !== 'object') return 'Default (RNG)';
+  if (luckConfig.mode === 'infinite') return 'INFINITE (100% Win)';
+  if (luckConfig.mode === 'percent' && typeof luckConfig.percent === 'number') {
+    return `${luckConfig.percent}% Win Chance`;
+  }
+  return 'Default (RNG)';
+}
+
+function rollWithLuck(luckConfig, baseWinChance) {
+  if (luckConfig && typeof luckConfig === 'object') {
+    if (luckConfig.mode === 'infinite') return true;
+    if (luckConfig.mode === 'percent' && typeof luckConfig.percent === 'number') {
+      return Math.random() * 100 < luckConfig.percent;
+    }
+  }
+  return Math.random() < baseWinChance;
+}
+
+function hasInfiniteLuckConfig(luckConfig) {
+  return Boolean(luckConfig && typeof luckConfig === 'object' && luckConfig.mode === 'infinite');
+}
+
+// ==========================================
+// 50 UNIQUE GAMBLING COMMANDS WITH DISTINCT MECHANICS
+// ==========================================
+const EXTRA_GAMBLE_GAMES = [
+  { name: 'roulette_nova', title: 'Nova Wheel', mechanic: 'red/black/green pocket spin', baseChance: 0.48, winNum: 2, winDen: 1, emoji: '🎡', samples: ['🔴 Crimson 14', '⚫ Obsidian 07', '🟢 Nova Zero'] },
+  { name: 'blackjack_blitz', title: 'Blackjack Blitz', mechanic: 'beat dealer 21 draw', baseChance: 0.49, winNum: 5, winDen: 2, emoji: '🃏', samples: ['🃏 Natural 21', '🂠 Soft 20', '💥 Bust 23'] },
+  { name: 'rocket_crash', title: 'Rocket Crash', mechanic: 'eject before atmosphere surge', baseChance: 0.45, winNum: 3, winDen: 1, emoji: '🚀', samples: ['🚀 Ejected at 3.0x', '🌌 Orbit Reached', '💥 Engine Stall'] },
+  { name: 'mines_step', title: 'Mines Step', mechanic: 'step across safe grid tiles', baseChance: 0.47, winNum: 9, winDen: 4, emoji: '💣', samples: ['💎 Safe Gem Tile', '🟦 Clean Tile', '💣 Triggered Mine'] },
+  { name: 'plinko_drop', title: 'Plinko Drop', mechanic: 'peg bounce into outer slot', baseChance: 0.44, winNum: 7, winDen: 2, emoji: '⚪', samples: ['🎯 Edge Multiplier Slot', '🟡 Mid Pocket', '📉 Center Low Slot'] },
+  { name: 'keno_draw', title: 'Keno Draw', mechanic: 'match drawn lucky balls', baseChance: 0.42, winNum: 3, winDen: 1, emoji: '🔢', samples: ['🎱 5/5 Balls Matched', '🔵 3/5 Matched', '⚪ 1/5 Miss'] },
+  { name: 'baccarat_royal', title: 'Baccarat Royal', mechanic: 'punto banco high hand', baseChance: 0.49, winNum: 2, winDen: 1, emoji: '🏦', samples: ['👑 Royal 9', '🎴 Hand 8', '🃏 Hand 4'] },
+  { name: 'derby_sprint', title: 'Derby Sprint', mechanic: 'photo-finish turf race', baseChance: 0.4, winNum: 4, winDen: 1, emoji: '🐎', samples: ['🐎 #2 Photo Finish 1st', '🏇 #5 Late Surge', '🐢 #8 Muddy Trail'] },
+  { name: 'dragon_claw', title: 'Dragon Claw', mechanic: 'ancient beast vs tiger strike', baseChance: 0.5, winNum: 2, winDen: 1, emoji: '🐉', samples: ['🐉 Dragon Roar Win', '🐯 Tiger Fang Win', '💨 Smoke Deflect'] },
+  { name: 'wheel_spin', title: 'Fortune Wheel', mechanic: 'segmented prize ring', baseChance: 0.45, winNum: 5, winDen: 2, emoji: '🎯', samples: ['🏆 Gold Wedge', '✨ Silver Wedge', '🥀 Empty Wedge'] },
+  { name: 'poker_pair', title: 'Poker Pair', mechanic: 'five-card showdown pair check', baseChance: 0.43, winNum: 3, winDen: 1, emoji: '♠️', samples: ['♠️ Full House', '♦️ Pocket Aces', '🗑️ High Card Only'] },
+  { name: 'craps_roll', title: 'Craps Pass', mechanic: 'come-out dice point roll', baseChance: 0.48, winNum: 2, winDen: 1, emoji: '🎲', samples: ['🎲 Natural 7/11', '🎯 Point Hit', '❌ Snake Eyes'] },
+  { name: 'lotto_ticket', title: 'Lotto Ticket', mechanic: 'instant draw ticket match', baseChance: 0.36, winNum: 5, winDen: 1, emoji: '🎟️', samples: ['🎟️ Jackpot Ticket', '🎫 Bonus Match', '📄 Non-Winning Stub'] },
+  { name: 'scratch_card', title: 'Scratch Card', mechanic: 'foil reveal 3 matching icons', baseChance: 0.44, winNum: 5, winDen: 2, emoji: '💳', samples: ['✨ 3x Matching Foil', '🪙 2x Partial Reveal', '🩶 Blank Foil'] },
+  { name: 'limbo_climb', title: 'Limbo Climb', mechanic: 'target multiplier threshold', baseChance: 0.46, winNum: 9, winDen: 4, emoji: '📈', samples: ['📈 Cleared 2.25x Target', '🚀 High Spike', '📉 Dropped Early'] },
+  { name: 'hilo_streak', title: 'Hi-Lo Streak', mechanic: 'predict next card higher/lower', baseChance: 0.48, winNum: 2, winDen: 1, emoji: '↕️', samples: ['⬆️ Higher Card Hit', '⬇️ Lower Card Hit', '🔄 Reversed Card'] },
+  { name: 'tower_floor', title: 'Tower Climb', mechanic: 'ascend floors without trapdoor', baseChance: 0.43, winNum: 3, winDen: 1, emoji: '🏰', samples: ['🏰 Summit Floor Reached', '🪜 Upper Stair', '🕳️ Trapdoor Opened'] },
+  { name: 'vault_crack', title: 'Vault Crack', mechanic: '3-digit combination lock', baseChance: 0.41, winNum: 3, winDen: 1, emoji: '🧰', samples: ['🔓 Tumblers Aligned', '🔑 Click Heard', '🔒 Alarm Triggered'] },
+  { name: 'cascade_coins', title: 'Coin Cascade', mechanic: 'chain-reaction coin tumble', baseChance: 0.47, winNum: 2, winDen: 1, emoji: '🪙', samples: ['🪙 Chain Cascade x2', '✨ Ripple Drop', '🪨 Jammed Chute'] },
+  { name: 'lucky_sevens', title: 'Lucky Sevens', mechanic: 'triple-7 bonus alignment', baseChance: 0.38, winNum: 4, winDen: 1, emoji: '7️⃣', samples: ['7️⃣7️⃣7️⃣ Triple Seven', '7️⃣ Double Seven', '🔸 Off-Mark'] },
+  { name: 'diamond_mine', title: 'Diamond Mine', mechanic: 'deep vein pickaxe swing', baseChance: 0.42, winNum: 3, winDen: 1, emoji: '💎', samples: ['💎 Raw Diamond Vein', '⛏️ Deep Seam', '🪨 Cave Rubble'] },
+  { name: 'golden_safe', title: 'Golden Safe', mechanic: 'laser grid lockbox bypass', baseChance: 0.4, winNum: 3, winDen: 1, emoji: '🔐', samples: ['🔐 Gold Bullion Unlocked', '🗝️ Bypassed Latch', '🚨 Laser Trip'] },
+  { name: 'neon_spin', title: 'Neon Spin', mechanic: 'synthwave glow reel', baseChance: 0.46, winNum: 9, winDen: 4, emoji: '🪩', samples: ['🪩 Neon Overdrive', '💜 Synth Glow', '🔌 Power Flicker'] },
+  { name: 'cyber_dice', title: 'Cyber Dice', mechanic: 'dual-core digital die roll', baseChance: 0.5, winNum: 2, winDen: 1, emoji: '🤖', samples: ['🤖 Core Sync 100%', '⚡ Overclock Roll', '⚠️ Packet Loss'] },
+  { name: 'astro_orbit', title: 'Astro Orbit', mechanic: 'gravity slingshot around planet', baseChance: 0.45, winNum: 5, winDen: 2, emoji: '🪐', samples: ['🪐 Clean Slingshot', '🛸 Deep Space Drift', '🌀 Orbital Decay'] },
+  { name: 'meteor_impact', title: 'Meteor Impact', mechanic: 'crater crystal harvest', baseChance: 0.42, winNum: 3, winDen: 1, emoji: '☄️', samples: ['☄️ Star Core Found', '✨ Rim Shard', '🌫️ Dust Cloud'] },
+  { name: 'phoenix_rise', title: 'Phoenix Rise', mechanic: 'rebirth ember multiplication', baseChance: 0.43, winNum: 5, winDen: 2, emoji: '🔥', samples: ['🔥 Full Rebirth Surge', '🕯️ Glowing Ember', '💨 Cold Ash'] },
+  { name: 'frost_flip', title: 'Frost Flip', mechanic: 'ice crystal face flip', baseChance: 0.47, winNum: 2, winDen: 1, emoji: '❄️', samples: ['❄️ Solid Ice Face', '🧊 Glacial Shard', '💧 Melted Slip'] },
+  { name: 'thunder_strike', title: 'Thunder Strike', mechanic: 'lightning bolt charge', baseChance: 0.46, winNum: 9, winDen: 4, emoji: '⚡', samples: ['⚡ Direct Bolt Surge', '🌩️ Storm Arc', '☁️ Grounded Spark'] },
+  { name: 'shadow_bet', title: 'Shadow Bet', mechanic: 'stealth eclipse wager', baseChance: 0.48, winNum: 2, winDen: 1, emoji: '🌑', samples: ['🌑 Eclipse Ambush Win', '🌘 Crescent Edge', '☀️ Daylight Miss'] },
+  { name: 'solar_flare', title: 'Solar Flare', mechanic: 'corona burst amplification', baseChance: 0.41, winNum: 3, winDen: 1, emoji: '☀️', samples: ['☀️ Coronal Mega-Flare', '🔆 Solar Wind', '🌑 Sunspot Dip'] },
+  { name: 'crown_wager', title: 'Crown Wager', mechanic: 'royal court tournament', baseChance: 0.43, winNum: 5, winDen: 2, emoji: '👑', samples: ['👑 Sovereign Victory', '🛡️ Royal Guard Win', '⚔️ Unseated'] },
+  { name: 'samurai_slash', title: 'Samurai Slash', mechanic: 'one-stroke blade draw', baseChance: 0.48, winNum: 2, winDen: 1, emoji: '⚔️', samples: ['⚔️ Clean Iaido Cut', '🍃 Wind Parry', '🛡️ Guarded Block'] },
+  { name: 'ninja_vanish', title: 'Ninja Vanish', mechanic: 'smoke bomb escape bet', baseChance: 0.47, winNum: 2, winDen: 1, emoji: '🥷', samples: ['🥷 Shadow Escape Win', '💨 Smoke Veil', '🔦 Spotted'] },
+  { name: 'wizard_potion', title: 'Wizard Brew', mechanic: 'alchemical elixir mix', baseChance: 0.44, winNum: 5, winDen: 2, emoji: '🧪', samples: ['🧪 Gold Transmutation', '✨ Bubbling Brew', '🫧 Fizzled Flask'] },
+  { name: 'crystal_gaze', title: 'Crystal Gaze', mechanic: 'oracle vision prophecy', baseChance: 0.45, winNum: 5, winDen: 2, emoji: '🔮', samples: ['🔮 Clear Golden Vision', '🌫️ Swirling Mist', '🪞 Clouded Orb'] },
+  { name: 'pirate_plunder', title: 'Pirate Plunder', mechanic: 'sunken galleon treasure', baseChance: 0.42, winNum: 3, winDen: 1, emoji: '🏴‍☠️', samples: ['🏴‍☠️ Captain Chest Loot', '⚓ Reef Cache', '🦈 Kraken Ambush'] },
+  { name: 'arcade_combo', title: 'Arcade Combo', mechanic: 'high-score combo chain', baseChance: 0.46, winNum: 9, winDen: 4, emoji: '🕹️', samples: ['🕹️ x16 Combo Finish', '👾 Stage Clear', '💀 Game Over'] },
+  { name: 'turbo_drift', title: 'Turbo Drift', mechanic: 'hairpin boost corner', baseChance: 0.37, winNum: 4, winDen: 1, emoji: '🏎️', samples: ['🏎️ Apex Boost Win', '💨 Tire Smoke', '🚧 Wall Clip'] },
+  { name: 'clover_field', title: 'Clover Field', mechanic: 'four-leaf clover hunt', baseChance: 0.49, winNum: 2, winDen: 1, emoji: '🍀', samples: ['🍀 Four-Leaf Found', '🌿 Meadow Patch', '🍂 Dry Leaf'] },
+  { name: 'starlight_wish', title: 'Starlight Wish', mechanic: 'shooting star wish grant', baseChance: 0.47, winNum: 2, winDen: 1, emoji: '🌟', samples: ['🌟 Shooting Star Granted', '🌠 Sky Trail', '☁️ Overcast Sky'] },
+  { name: 'vortex_pull', title: 'Vortex Pull', mechanic: 'whirlpool coin extraction', baseChance: 0.44, winNum: 5, winDen: 2, emoji: '🌀', samples: ['🌀 Spiral Core Pull', '🌊 Outer Current', '🪨 Eddy Stall'] },
+  { name: 'magma_surge', title: 'Magma Surge', mechanic: 'volcanic vent pressure', baseChance: 0.43, winNum: 5, winDen: 2, emoji: '🌋', samples: ['🌋 Magma Geyser Win', '🔥 Lava Flow', '🪨 Cooled Basalt'] },
+  { name: 'emerald_vein', title: 'Emerald Vein', mechanic: 'cavern gem strike', baseChance: 0.45, winNum: 5, winDen: 2, emoji: '💚', samples: ['💚 Pure Emerald Cut', '🌿 Moss Seam', '🪨 Empty Rock'] },
+  { name: 'royal_flush', title: 'Royal Flush', mechanic: 'suited royal draw', baseChance: 0.35, winNum: 5, winDen: 1, emoji: '🃏', samples: ['🃏 Royal Sequence Hit', '♠️ Suited Draw', '🃏 Broken Hand'] },
+  { name: 'quantum_split', title: 'Quantum Split', mechanic: 'superposition state collapse', baseChance: 0.5, winNum: 2, winDen: 1, emoji: '⚛️', samples: ['⚛️ Constructive Wave', '🔬 Entangled Match', '📉 Destructive Collapse'] },
+  { name: 'hyper_reels', title: 'Hyper Reels', mechanic: 'turbo 3-reel spin', baseChance: 0.42, winNum: 3, winDen: 1, emoji: '🎰', samples: ['🎰 Hyper Line Hit', '✨ Reel Lock', '🔄 Off-Reel'] },
+  { name: 'ultra_poly', title: 'Ultra Poly', mechanic: '20-sided polyhedron roll', baseChance: 0.46, winNum: 9, winDen: 4, emoji: '🎲', samples: ['🎲 Crit 20 Roll', '🎯 High Face', '🔻 Low Face'] },
+  { name: 'omega_surge', title: 'Omega Surge', mechanic: 'overdrive energy pulse', baseChance: 0.36, winNum: 4, winDen: 1, emoji: '🔱', samples: ['🔱 Omega Peak Surge', '⚡ Arc Pulse', '🪫 Drained Cell'] },
+  { name: 'infinity_jackpot', title: 'Infinity Vault', mechanic: 'boundless vault multiplier', baseChance: 0.34, winNum: 5, winDen: 1, emoji: '♾️', samples: ['♾️ Vault Unlocked', '✨ Resonance Hit', '🔒 Sealed Door'] }
+];
+
+const EXTRA_GAMBLE_MAP = new Map(EXTRA_GAMBLE_GAMES.map((g) => [g.name, g]));
+
 // ==========================================
 // COMMANDS ALLOWED FOR USER INSTALL (SERVERS WHERE THE BOT IS NOT IN)
 // ==========================================
@@ -47,11 +197,14 @@ const USER_INSTALL_ALLOWED_COMMANDS = new Set([
   'poolbet',
   'loan',
   'repay',
+  'godmode',
+  'give',
   'roast',
   'vibecheck',
   '8ball',
   'ship',
-  'fortune'
+  'fortune',
+  ...EXTRA_GAMBLE_GAMES.map((g) => g.name)
 ]);
 
 // ==========================================
@@ -59,14 +212,13 @@ const USER_INSTALL_ALLOWED_COMMANDS = new Set([
 // ==========================================
 const DATA_FILE = path.join(__dirname, 'bot_data.json');
 const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
-const STARTING_BALANCE = 1000;
-const DAILY_REWARD = 500;
+const STARTING_BALANCE = 1000n;
+const DAILY_REWARD = 500n;
 const DAILY_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const DUEL_TIMEOUT_MS = 60 * 1000;
 const POOLBET_DURATION_MS = 60 * 1000;
 
 const LOAN_INTEREST_INTERVAL_MS = 5 * 60 * 1000; // Every 5 minutes
-const LOAN_INTEREST_RATE = 0.05; // +5% every 5 minutes
 const LOAN_DURATION_MS = 60 * 60 * 1000; // 1 hour to repay
 const GAMBLING_BAN_MS = 24 * 60 * 60 * 1000; // 1 day gambling ban on default
 const BLACKLIST_ROLE_NAME = 'black listed from gambling';
@@ -204,30 +356,65 @@ function sleep(ms) {
 }
 
 // ==========================================
-// ECONOMY, LOANS & GAMBLING BLACKLIST HELPERS
+// ECONOMY, LUCK, LOANS & GAMBLING BLACKLIST HELPERS
 // ==========================================
 function getUserEconomy(userId) {
   if (!persistedState.economy[userId] || typeof persistedState.economy[userId] !== 'object') {
     persistedState.economy[userId] = {
-      balance: STARTING_BALANCE,
-      lastDaily: 0
+      balance: STARTING_BALANCE.toString(),
+      lastDaily: 0,
+      luck: null
     };
     saveState();
   }
-  if (typeof persistedState.economy[userId].balance !== 'number') {
-    persistedState.economy[userId].balance = STARTING_BALANCE;
+  const entry = persistedState.economy[userId];
+  if (entry.balance === undefined || entry.balance === null) {
+    entry.balance = STARTING_BALANCE.toString();
   }
-  if (typeof persistedState.economy[userId].lastDaily !== 'number') {
-    persistedState.economy[userId].lastDaily = 0;
+  if (typeof entry.lastDaily !== 'number') {
+    entry.lastDaily = 0;
   }
-  return persistedState.economy[userId];
+  // Backward compatibility with previous boolean infiniteLuck field
+  if (!entry.luck || typeof entry.luck !== 'object') {
+    if (entry.infiniteLuck === true) {
+      entry.luck = { mode: 'infinite', label: 'INFINITE' };
+    } else {
+      entry.luck = null;
+    }
+  }
+  return entry;
 }
 
-function addUserBalance(userId, delta) {
+function getBalanceBigInt(userId) {
   const acc = getUserEconomy(userId);
-  acc.balance = Math.max(0, Math.floor(acc.balance + delta));
+  return toBigIntSafe(acc.balance, STARTING_BALANCE);
+}
+
+function setBalanceBigInt(userId, nextVal) {
+  const acc = getUserEconomy(userId);
+  const clean = nextVal >= 0n ? nextVal : 0n;
+  acc.balance = clean.toString();
   saveState();
-  return acc.balance;
+  return clean;
+}
+
+function addUserBalanceBigInt(userId, deltaBigInt) {
+  const current = getBalanceBigInt(userId);
+  const next = current + deltaBigInt;
+  return setBalanceBigInt(userId, next < 0n ? 0n : next);
+}
+
+function getUserLuck(userId) {
+  const acc = getUserEconomy(userId);
+  return acc.luck;
+}
+
+function setUserLuck(userId, luckObj) {
+  const acc = getUserEconomy(userId);
+  acc.luck = luckObj;
+  acc.infiniteLuck = luckObj && luckObj.mode === 'infinite';
+  saveState();
+  return acc.luck;
 }
 
 async function assignBlacklistRoleInGuilds(userId, reason = 'Unpaid loan after 1 hour') {
@@ -323,7 +510,6 @@ function processLoansTick(now = Date.now()) {
       changed = true;
     }
 
-    // Check expiration (1 hour)
     if (now >= loan.expiresAt) {
       delete persistedState.loans[userId];
       changed = true;
@@ -331,16 +517,16 @@ function processLoansTick(now = Date.now()) {
       continue;
     }
 
-    // Apply +5% interest every 5 minutes
+    let owed = toBigIntSafe(loan.amountOwed, 0n);
     while (now >= loan.nextInterestAt && loan.nextInterestAt <= loan.expiresAt) {
-      const increased = Math.max(loan.amountOwed + 1, Math.ceil(loan.amountOwed * (1 + LOAN_INTEREST_RATE)));
-      loan.amountOwed = increased;
+      const increased = (owed * 105n + 99n) / 100n;
+      owed = increased > owed ? increased : owed + 1n;
+      loan.amountOwed = owed.toString();
       loan.nextInterestAt += LOAN_INTEREST_INTERVAL_MS;
       changed = true;
     }
   }
 
-  // Also clean expired bans
   for (const [userId, ban] of Object.entries(persistedState.gamblingBlacklist)) {
     if (!ban || typeof ban.expiresAt !== 'number' || now >= ban.expiresAt) {
       delete persistedState.gamblingBlacklist[userId];
@@ -375,7 +561,7 @@ function buildPoolBetEmbed(pool) {
   return new EmbedBuilder()
     .setTitle('🎲 Open Pool Bet — Click Join to Bet Against!')
     .setDescription(
-      `<@${pool.hostId}> started a bet for **${pool.amount.toLocaleString()}** coins per player!\n` +
+      `<@${pool.hostId}> started a bet for **${formatCoins(pool.amount)}** coins per player!\n` +
       `• **Host pick:** **${sideLabel}** (Challengers take **${counterLabel}**)\n` +
       `• **Players against (${entrantsList.length}):** ${entrantsText}\n` +
       `• **Window:** 60 seconds`
@@ -390,13 +576,15 @@ async function settlePoolBet(interaction, poolId) {
   activePoolBets.delete(poolId);
 
   const validEntrants = Array.from(pool.entrants).filter((userId) => {
-    const acc = getUserEconomy(userId);
-    return acc.balance >= pool.amount;
+    return getBalanceBigInt(userId) >= pool.amount;
   });
 
-  const hostAcc = getUserEconomy(pool.hostId);
-  const maxAffordableHost = Math.floor(hostAcc.balance / pool.amount);
-  const finalEntrants = validEntrants.slice(0, Math.max(0, maxAffordableHost));
+  const hostBal = getBalanceBigInt(pool.hostId);
+  const maxAffordableHost = pool.amount > 0n ? hostBal / pool.amount : 0n;
+  const maxCount = maxAffordableHost > BigInt(Number.MAX_SAFE_INTEGER)
+    ? Number.MAX_SAFE_INTEGER
+    : Number(maxAffordableHost);
+  const finalEntrants = validEntrants.slice(0, Math.max(0, maxCount));
 
   if (finalEntrants.length === 0) {
     await interaction
@@ -409,49 +597,53 @@ async function settlePoolBet(interaction, poolId) {
     return;
   }
 
-  const outcome = Math.random() < 0.5 ? 'heads' : 'tails';
+  const hostLuck = hasInfiniteLuckConfig(getUserLuck(pool.hostId));
+  const anyEntrantLuck = finalEntrants.some((id) => hasInfiniteLuckConfig(getUserLuck(id)));
+
+  let outcome = Math.random() < 0.5 ? 'heads' : 'tails';
+  if (hostLuck && !anyEntrantLuck) {
+    outcome = pool.hostSide;
+  } else if (anyEntrantLuck && !hostLuck) {
+    outcome = pool.hostSide === 'heads' ? 'tails' : 'heads';
+  }
+
   const outcomeLabel = outcome === 'heads' ? 'Heads' : 'Tails';
   const hostWon = outcome === pool.hostSide;
-  const totalPot = pool.amount * finalEntrants.length;
+  const totalPot = pool.amount * BigInt(finalEntrants.length);
 
   if (hostWon) {
-    hostAcc.balance += totalPot;
+    const newHostBal = addUserBalanceBigInt(pool.hostId, totalPot);
     for (const entrantId of finalEntrants) {
-      const eAcc = getUserEconomy(entrantId);
-      eAcc.balance = Math.max(0, eAcc.balance - pool.amount);
+      addUserBalanceBigInt(entrantId, -pool.amount);
     }
-    saveState();
 
     const losersMentions = finalEntrants.map((id) => `<@${id}>`).join(', ');
     await interaction
       .editReply({
         content:
           `🪙 Coin landed on **${outcomeLabel}**!\n` +
-          `🏆 <@${pool.hostId}> won **+${totalPot.toLocaleString()}** coins against ${losersMentions}!\n` +
-          `• **Host balance:** **${hostAcc.balance.toLocaleString()}**`,
+          `🏆 <@${pool.hostId}> won **+${formatCoins(totalPot)}** coins against ${losersMentions}!\n` +
+          `• **Host balance:** **${formatCoins(newHostBal)}**`,
         embeds: [],
         components: []
       })
       .catch(() => {});
   } else {
-    hostAcc.balance = Math.max(0, hostAcc.balance - totalPot);
-    for (const entrantId of finalEntrants) {
-      const eAcc = getUserEconomy(entrantId);
-      eAcc.balance += pool.amount;
-    }
-    saveState();
-
+    const newHostBal = addUserBalanceBigInt(pool.hostId, -totalPot);
     const winnersSummary = finalEntrants
-      .map((id) => `<@${id}> (**+${pool.amount.toLocaleString()}**, bal: **${getUserEconomy(id).balance.toLocaleString()}**)`)
+      .map((id) => {
+        const nextBal = addUserBalanceBigInt(id, pool.amount);
+        return `<@${id}> (**+${formatCoins(pool.amount)}**, bal: **${formatCoins(nextBal)}**)`;
+      })
       .join(', ');
 
     await interaction
       .editReply({
         content:
           `🪙 Coin landed on **${outcomeLabel}**!\n` +
-          `🎉 Challengers beat <@${pool.hostId}> (**-${totalPot.toLocaleString()}** total)!\n` +
+          `🎉 Challengers beat <@${pool.hostId}> (**-${formatCoins(totalPot)}** total)!\n` +
           `• **Winners:** ${winnersSummary}\n` +
-          `• **Host balance:** **${hostAcc.balance.toLocaleString()}**`,
+          `• **Host balance:** **${formatCoins(newHostBal)}**`,
         embeds: [],
         components: []
       })
@@ -994,12 +1186,49 @@ function applyInstallContexts(builder, allowExternal) {
     .setContexts([InteractionContextType.Guild]);
 }
 
+const extraGambleBuilders = EXTRA_GAMBLE_GAMES.map((game) =>
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName(game.name)
+      .setDescription(`${game.emoji} ${game.title}: ${game.mechanic} (${game.winNum}/${game.winDen}x)`)
+      .addIntegerOption((opt) =>
+        opt.setName('amount').setDescription('Coins to bet').setRequired(true).setMinValue(1)
+      ),
+    USER_INSTALL_ALLOWED_COMMANDS.has(game.name)
+  )
+);
+
 const commandBuilders = [
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('a')
       .setDescription('Replies with a'),
     USER_INSTALL_ALLOWED_COMMANDS.has('a')
+  ),
+
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('godmode')
+      .setDescription('Owner-only: grant 1 Googolplex coins + infinite luck'),
+    USER_INSTALL_ALLOWED_COMMANDS.has('godmode')
+  ),
+
+  applyInstallContexts(
+    new SlashCommandBuilder()
+      .setName('give')
+      .setDescription('Owner-only luck controls')
+      .addSubcommand((sub) =>
+        sub
+          .setName('luck')
+          .setDescription('Set your luck from 1 to 100 or "infinito"')
+          .addStringOption((opt) =>
+            opt
+              .setName('luck')
+              .setDescription('1-100 or "infinito"')
+              .setRequired(true)
+          )
+      ),
+    USER_INSTALL_ALLOWED_COMMANDS.has('give')
   ),
 
   applyInstallContexts(
@@ -1080,7 +1309,7 @@ const commandBuilders = [
   applyInstallContexts(
     new SlashCommandBuilder()
       .setName('balance')
-      .setDescription('Check your gambling coins and active loan'),
+      .setDescription('Check your gambling coins, luck status, and active loan'),
     USER_INSTALL_ALLOWED_COMMANDS.has('balance')
   ),
 
@@ -1204,6 +1433,8 @@ const commandBuilders = [
       ),
     USER_INSTALL_ALLOWED_COMMANDS.has('repay')
   ),
+
+  ...extraGambleBuilders,
 
   // 5 FUN COMMANDS (FOR EVERYONE)
   applyInstallContexts(
@@ -1528,6 +1759,56 @@ client.on('interactionCreate', async (interaction) => {
     }
 
     // ==========================================
+    // EXCLUSIVE GODMODE & /give luck COMMANDS
+    // ==========================================
+    if (cmd === 'godmode') {
+      if (!isPrimaryController(actorMember, interaction.user.id)) {
+        return interaction.reply({
+          content: '🚫 Este comando es exclusivo para el dueño/controlador principal.',
+          ephemeral: true
+        });
+      }
+
+      setUserLuck(interaction.user.id, { mode: 'infinite', label: 'INFINITE' });
+      const nextBal = setBalanceBigInt(interaction.user.id, GOOGOLPLEX);
+
+      return interaction.reply({
+        content:
+          `🔱 **GODMODE ACTIVADO** para ${interaction.user}!\n` +
+          `• **Suerte:** **INFINITE (100% Win)**\n` +
+          `• **Balance:** **${formatCoins(nextBal)}**`,
+        ephemeral: true
+      });
+    }
+
+    if (cmd === 'give') {
+      const sub = interaction.options.getSubcommand();
+      if (sub === 'luck') {
+        if (!isPrimaryController(actorMember, interaction.user.id)) {
+          return interaction.reply({
+            content: '🚫 Solo tú puedes usar `/give luck`.',
+            ephemeral: true
+          });
+        }
+
+        const rawLuck = interaction.options.getString('luck');
+        const parsedLuck = parseLuckInput(rawLuck);
+        if (!parsedLuck) {
+          return interaction.reply({
+            content: '❌ Valor inválido. Usa un número del **1** al **100** o escribe **"infinito"**. ',
+            ephemeral: true
+          });
+        }
+
+        setUserLuck(interaction.user.id, parsedLuck);
+        return interaction.reply({
+          content: `🍀 Suerte actualizada para ${interaction.user}: **${formatLuckDisplay(parsedLuck)}**.`,
+          ephemeral: true
+        });
+      }
+    }
+
+    // ==========================================
     // 5 FUN COMMANDS (FOR EVERYONE)
     // ==========================================
     if (cmd === 'roast') {
@@ -1570,7 +1851,7 @@ client.on('interactionCreate', async (interaction) => {
     }
 
     // ==========================================
-    // GAMBLING, DUEL, TRANSFER, POOLBET & LOANS
+    // GAMBLING, DUEL, TRANSFER, POOLBET, LOANS & 50 UNIQUE GAMES
     // ==========================================
     const checkGamblingBan = () => {
       const ban = getActiveGamblingBan(interaction.user.id, Date.now());
@@ -1582,14 +1863,19 @@ client.on('interactionCreate', async (interaction) => {
     };
 
     if (cmd === 'balance') {
-      const acc = getUserEconomy(interaction.user.id);
+      const bal = getBalanceBigInt(interaction.user.id);
+      const luck = getUserLuck(interaction.user.id);
       const activeLoan = persistedState.loans[interaction.user.id];
       const ban = getActiveGamblingBan(interaction.user.id, Date.now());
 
       let extra = '';
+      if (luck) {
+        extra += `\n🍀 **Luck:** **${formatLuckDisplay(luck)}**`;
+      }
       if (activeLoan) {
+        const owed = toBigIntSafe(activeLoan.amountOwed, 0n);
         const left = formatTimeAgo(Math.max(1000, activeLoan.expiresAt - Date.now()));
-        extra += `\n🏦 **Active Loan:** **${activeLoan.amountOwed.toLocaleString()}** coins (+5% every 5m, due in **${left}**)`;
+        extra += `\n🏦 **Active Loan:** **${formatCoins(owed)}** coins (+5% every 5m, due in **${left}**)`;
       }
       if (ban) {
         const banLeft = formatTimeAgo(Math.max(1000, ban.expiresAt - Date.now()));
@@ -1597,7 +1883,7 @@ client.on('interactionCreate', async (interaction) => {
       }
 
       return interaction.reply({
-        content: `🪙 **${interaction.user.username}** has **${acc.balance.toLocaleString()}** coins.${extra}`
+        content: `🪙 **${interaction.user.username}** has **${formatCoins(bal)}** coins.${extra}`
       });
     }
 
@@ -1612,10 +1898,9 @@ client.on('interactionCreate', async (interaction) => {
         });
       }
       acc.lastDaily = now;
-      acc.balance += DAILY_REWARD;
-      saveState();
+      const nextBal = addUserBalanceBigInt(interaction.user.id, DAILY_REWARD);
       return interaction.reply({
-        content: `🎁 Claimed **+${DAILY_REWARD}** coins! Current balance: **${acc.balance.toLocaleString()}** coins.`
+        content: `🎁 Claimed **+${formatCoins(DAILY_REWARD)}** coins! Current balance: **${formatCoins(nextBal)}** coins.`
       });
     }
 
@@ -1627,21 +1912,25 @@ client.on('interactionCreate', async (interaction) => {
 
       if (persistedState.loans[interaction.user.id]) {
         const existing = persistedState.loans[interaction.user.id];
+        const owed = toBigIntSafe(existing.amountOwed, 0n);
         const left = formatTimeAgo(Math.max(1000, existing.expiresAt - Date.now()));
         return interaction.reply({
-          content: `❌ You already have an active loan of **${existing.amountOwed.toLocaleString()}** coins (due in **${left}**). Repay it first with \`/repay\`.`,
+          content: `❌ You already have an active loan of **${formatCoins(owed)}** coins (due in **${left}**). Repay it first with \`/repay\`.`,
           ephemeral: true
         });
       }
 
-      const amount = interaction.options.getInteger('amount');
+      const amount = parseAmountBigInt(interaction.options.getInteger('amount'));
+      if (!amount) {
+        return interaction.reply({ content: '❌ Invalid amount.', ephemeral: true });
+      }
+
       const now = Date.now();
-      const acc = getUserEconomy(interaction.user.id);
-      acc.balance += amount;
+      const nextBal = addUserBalanceBigInt(interaction.user.id, amount);
 
       persistedState.loans[interaction.user.id] = {
-        principal: amount,
-        amountOwed: amount,
+        principal: amount.toString(),
+        amountOwed: amount.toString(),
         createdAt: now,
         nextInterestAt: now + LOAN_INTEREST_INTERVAL_MS,
         expiresAt: now + LOAN_DURATION_MS
@@ -1650,7 +1939,7 @@ client.on('interactionCreate', async (interaction) => {
 
       return interaction.reply({
         content:
-          `🏦 Loan approved for **+${amount.toLocaleString()}** coins! Balance: **${acc.balance.toLocaleString()}**.\n` +
+          `🏦 Loan approved for **+${formatCoins(amount)}** coins! Balance: **${formatCoins(nextBal)}**.\n` +
           `• **Interest:** **+5%** every **5 minutes**\n` +
           `• **Deadline:** **1 hour** — if unpaid, you get **${BLACKLIST_ROLE_NAME}** and cannot gamble for **1 day**!`
       });
@@ -1662,31 +1951,34 @@ client.on('interactionCreate', async (interaction) => {
         return interaction.reply({ content: 'ℹ️ You do not have an active loan.', ephemeral: true });
       }
 
-      const acc = getUserEconomy(interaction.user.id);
-      const requested = interaction.options.getInteger('amount');
-      const targetPay = requested ? Math.min(requested, loan.amountOwed) : loan.amountOwed;
+      const owed = toBigIntSafe(loan.amountOwed, 0n);
+      const bal = getBalanceBigInt(interaction.user.id);
+      const reqRaw = interaction.options.getInteger('amount');
+      const requested = reqRaw ? parseAmountBigInt(reqRaw) : null;
+      const targetPay = requested && requested < owed ? requested : owed;
 
-      if (targetPay > acc.balance) {
+      if (targetPay > bal) {
         return interaction.reply({
-          content: `❌ You only have **${acc.balance.toLocaleString()}** coins (owed: **${loan.amountOwed.toLocaleString()}**).`,
+          content: `❌ You only have **${formatCoins(bal)}** coins (owed: **${formatCoins(owed)}**).`,
           ephemeral: true
         });
       }
 
-      acc.balance -= targetPay;
-      loan.amountOwed -= targetPay;
+      const nextBal = addUserBalanceBigInt(interaction.user.id, -targetPay);
+      const remainingDebt = owed - targetPay;
 
-      if (loan.amountOwed <= 0) {
+      if (remainingDebt <= 0n) {
         delete persistedState.loans[interaction.user.id];
         saveState();
         return interaction.reply({
-          content: `✅ Loan fully repaid (**-${targetPay.toLocaleString()}** coins)! Remaining balance: **${acc.balance.toLocaleString()}**.`
+          content: `✅ Loan fully repaid (**-${formatCoins(targetPay)}** coins)! Remaining balance: **${formatCoins(nextBal)}**.`
         });
       }
 
+      loan.amountOwed = remainingDebt.toString();
       saveState();
       return interaction.reply({
-        content: `💳 Repaid **${targetPay.toLocaleString()}** coins. Remaining loan: **${loan.amountOwed.toLocaleString()}** | Balance: **${acc.balance.toLocaleString()}**.`
+        content: `💳 Repaid **${formatCoins(targetPay)}** coins. Remaining loan: **${formatCoins(remainingDebt)}** | Balance: **${formatCoins(nextBal)}**.`
       });
     }
 
@@ -1694,31 +1986,31 @@ client.on('interactionCreate', async (interaction) => {
       const banMsg = checkGamblingBan();
       if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
 
-      const amount = interaction.options.getInteger('amount');
+      const amount = parseAmountBigInt(interaction.options.getInteger('amount'));
       const side = interaction.options.getString('side');
-      const acc = getUserEconomy(interaction.user.id);
+      const bal = getBalanceBigInt(interaction.user.id);
 
-      if (amount > acc.balance) {
+      if (!amount || amount > bal) {
         return interaction.reply({
-          content: `❌ Not enough coins. Your balance is **${acc.balance.toLocaleString()}**.`,
+          content: `❌ Not enough coins. Your balance is **${formatCoins(bal)}**.`,
           ephemeral: true
         });
       }
 
-      const result = Math.random() < 0.5 ? 'heads' : 'tails';
+      const luck = getUserLuck(interaction.user.id);
+      const won = rollWithLuck(luck, 0.5);
+      const result = won ? side : side === 'heads' ? 'tails' : 'heads';
       const label = result === 'heads' ? 'Heads' : 'Tails';
 
-      if (result === side) {
-        acc.balance += amount;
-        saveState();
+      if (won) {
+        const nextBal = addUserBalanceBigInt(interaction.user.id, amount);
         return interaction.reply({
-          content: `🪙 It landed on **${label}**! You won **+${amount.toLocaleString()}** coins. Balance: **${acc.balance.toLocaleString()}**.`
+          content: `🪙 It landed on **${label}**! You won **+${formatCoins(amount)}** coins. Balance: **${formatCoins(nextBal)}**.`
         });
       } else {
-        acc.balance -= amount;
-        saveState();
+        const nextBal = addUserBalanceBigInt(interaction.user.id, -amount);
         return interaction.reply({
-          content: `🪙 It landed on **${label}**... You lost **-${amount.toLocaleString()}** coins. Balance: **${acc.balance.toLocaleString()}**.`
+          content: `🪙 It landed on **${label}**... You lost **-${formatCoins(amount)}** coins. Balance: **${formatCoins(nextBal)}**.`
         });
       }
     }
@@ -1727,37 +2019,52 @@ client.on('interactionCreate', async (interaction) => {
       const banMsg = checkGamblingBan();
       if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
 
-      const amount = interaction.options.getInteger('amount');
-      const acc = getUserEconomy(interaction.user.id);
+      const amount = parseAmountBigInt(interaction.options.getInteger('amount'));
+      const bal = getBalanceBigInt(interaction.user.id);
 
-      if (amount > acc.balance) {
+      if (!amount || amount > bal) {
         return interaction.reply({
-          content: `❌ Not enough coins. Your balance is **${acc.balance.toLocaleString()}**.`,
+          content: `❌ Not enough coins. Your balance is **${formatCoins(bal)}**.`,
           ephemeral: true
         });
       }
 
+      const luck = getUserLuck(interaction.user.id);
+      const jackpotHit = rollWithLuck(luck, 0.14);
+      const pairHit = jackpotHit || rollWithLuck(luck, 0.34);
+
       const symbols = ['🍒', '🍋', '💎', '🔔', '🍀'];
-      const r1 = symbols[Math.floor(Math.random() * symbols.length)];
-      const r2 = symbols[Math.floor(Math.random() * symbols.length)];
-      const r3 = symbols[Math.floor(Math.random() * symbols.length)];
-
-      let payout = 0;
-      let outcomeText = `You lost **-${amount.toLocaleString()}** coins.`;
-
-      if (r1 === r2 && r2 === r3) {
-        payout = amount * 4;
-        outcomeText = `🎉 **TRIPLE JACKPOT!** You won **+${payout.toLocaleString()}** coins.`;
-      } else if (r1 === r2 || r2 === r3 || r1 === r3) {
-        payout = Math.max(1, Math.floor(amount * 1.5));
-        outcomeText = `✨ **PAIR WIN!** You won **+${payout.toLocaleString()}** coins.`;
+      let r1, r2, r3;
+      if (jackpotHit) {
+        r1 = '💎';
+        r2 = '💎';
+        r3 = '💎';
+      } else if (pairHit) {
+        r1 = '🍀';
+        r2 = '🍀';
+        r3 = '🍋';
+      } else {
+        r1 = symbols[0];
+        r2 = symbols[1];
+        r3 = symbols[2];
       }
 
-      acc.balance = acc.balance - amount + payout;
-      saveState();
+      let payout = 0n;
+      let outcomeText = `You lost **-${formatCoins(amount)}** coins.`;
+
+      if (r1 === r2 && r2 === r3) {
+        payout = amount * 4n;
+        outcomeText = `🎉 **TRIPLE JACKPOT!** You won **+${formatCoins(payout)}** coins.`;
+      } else if (r1 === r2 || r2 === r3 || r1 === r3) {
+        const rawPair = (amount * 3n) / 2n;
+        payout = rawPair > 0n ? rawPair : 1n;
+        outcomeText = `✨ **PAIR WIN!** You won **+${formatCoins(payout)}** coins.`;
+      }
+
+      const nextBal = addUserBalanceBigInt(interaction.user.id, payout - amount);
 
       return interaction.reply({
-        content: `🎰 [ ${r1} | ${r2} | ${r3} ]\n${outcomeText} Current balance: **${acc.balance.toLocaleString()}**.`
+        content: `🎰 [ ${r1} | ${r2} | ${r3} ]\n${outcomeText} Current balance: **${formatCoins(nextBal)}**.`
       });
     }
 
@@ -1765,29 +2072,64 @@ client.on('interactionCreate', async (interaction) => {
       const banMsg = checkGamblingBan();
       if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
 
-      const amount = interaction.options.getInteger('amount');
-      const acc = getUserEconomy(interaction.user.id);
+      const amount = parseAmountBigInt(interaction.options.getInteger('amount'));
+      const bal = getBalanceBigInt(interaction.user.id);
 
-      if (amount > acc.balance) {
+      if (!amount || amount > bal) {
         return interaction.reply({
-          content: `❌ Not enough coins. Your balance is **${acc.balance.toLocaleString()}**.`,
+          content: `❌ Not enough coins. Your balance is **${formatCoins(bal)}**.`,
           ephemeral: true
         });
       }
 
-      const roll = Math.floor(Math.random() * 6) + 1;
+      const luck = getUserLuck(interaction.user.id);
+      const won = rollWithLuck(luck, 0.5);
+      const roll = won ? 6 : Math.floor(Math.random() * 3) + 1;
+
       if (roll >= 4) {
-        const win = roll === 6 ? amount * 2 : amount;
-        acc.balance += win;
-        saveState();
+        const win = roll === 6 ? amount * 2n : amount;
+        const nextBal = addUserBalanceBigInt(interaction.user.id, win);
         return interaction.reply({
-          content: `🎲 You rolled **${roll}**! You won **+${win.toLocaleString()}** coins. Balance: **${acc.balance.toLocaleString()}**.`
+          content: `🎲 You rolled **${roll}**! You won **+${formatCoins(win)}** coins. Balance: **${formatCoins(nextBal)}**.`
         });
       } else {
-        acc.balance -= amount;
-        saveState();
+        const nextBal = addUserBalanceBigInt(interaction.user.id, -amount);
         return interaction.reply({
-          content: `🎲 You rolled **${roll}**... You lost **-${amount.toLocaleString()}** coins. Balance: **${acc.balance.toLocaleString()}**.`
+          content: `🎲 You rolled **${roll}**... You lost **-${formatCoins(amount)}** coins. Balance: **${formatCoins(nextBal)}**.`
+        });
+      }
+    }
+
+    if (EXTRA_GAMBLE_MAP.has(cmd)) {
+      const banMsg = checkGamblingBan();
+      if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
+
+      const game = EXTRA_GAMBLE_MAP.get(cmd);
+      const amount = parseAmountBigInt(interaction.options.getInteger('amount'));
+      const bal = getBalanceBigInt(interaction.user.id);
+
+      if (!amount || amount > bal) {
+        return interaction.reply({
+          content: `❌ Not enough coins. Your balance is **${formatCoins(bal)}**.`,
+          ephemeral: true
+        });
+      }
+
+      const luck = getUserLuck(interaction.user.id);
+      const won = rollWithLuck(luck, game.baseChance);
+      const eventText = won ? game.samples[0] : game.samples[2];
+
+      if (won) {
+        const gross = (amount * BigInt(game.winNum)) / BigInt(game.winDen);
+        const netGain = gross > amount ? gross - amount : amount;
+        const nextBal = addUserBalanceBigInt(interaction.user.id, netGain);
+        return interaction.reply({
+          content: `${game.emoji} **${game.title}** (\`/${game.name}\`) — *${eventText}* | **WIN +${formatCoins(netGain)}**! Balance: **${formatCoins(nextBal)}**.`
+        });
+      } else {
+        const nextBal = addUserBalanceBigInt(interaction.user.id, -amount);
+        return interaction.reply({
+          content: `${game.emoji} **${game.title}** (\`/${game.name}\`) — *${eventText}* | **LOSS -${formatCoins(amount)}**. Balance: **${formatCoins(nextBal)}**.`
         });
       }
     }
@@ -1797,7 +2139,7 @@ client.on('interactionCreate', async (interaction) => {
       if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
 
       const opponent = interaction.options.getUser('user');
-      const amount = interaction.options.getInteger('amount');
+      const amount = parseAmountBigInt(interaction.options.getInteger('amount'));
       const sideOpt = interaction.options.getString('side') || (Math.random() < 0.5 ? 'heads' : 'tails');
 
       if (!opponent || opponent.bot || opponent.id === interaction.user.id) {
@@ -1814,19 +2156,19 @@ client.on('interactionCreate', async (interaction) => {
         });
       }
 
-      const challengerAcc = getUserEconomy(interaction.user.id);
-      const opponentAcc = getUserEconomy(opponent.id);
+      const challengerBal = getBalanceBigInt(interaction.user.id);
+      const opponentBal = getBalanceBigInt(opponent.id);
 
-      if (amount > challengerAcc.balance) {
+      if (!amount || amount > challengerBal) {
         return interaction.reply({
-          content: `❌ You don't have enough coins (**${challengerAcc.balance.toLocaleString()}** available).`,
+          content: `❌ You don't have enough coins (**${formatCoins(challengerBal)}** available).`,
           ephemeral: true
         });
       }
 
-      if (amount > opponentAcc.balance) {
+      if (amount > opponentBal) {
         return interaction.reply({
-          content: `❌ **${opponent.username}** only has **${opponentAcc.balance.toLocaleString()}** coins.`,
+          content: `❌ **${opponent.username}** only has **${formatCoins(opponentBal)}** coins.`,
           ephemeral: true
         });
       }
@@ -1845,8 +2187,8 @@ client.on('interactionCreate', async (interaction) => {
       const embed = new EmbedBuilder()
         .setTitle('⚔️ 1v1 Coin Bet Challenge')
         .setDescription(
-          `${interaction.user} challenges ${opponent} for **${amount.toLocaleString()}** coins each!\n` +
-          `• **Pot:** **${(amount * 2).toLocaleString()}** coins\n` +
+          `${interaction.user} challenges ${opponent} for **${formatCoins(amount)}** coins each!\n` +
+          `• **Pot:** **${formatCoins(amount * 2n)}** coins\n` +
           `• **${interaction.user.username}'s pick:** **${sideOpt === 'heads' ? 'Heads' : 'Tails'}**\n` +
           `• **Expires in:** 60 seconds`
         )
@@ -1878,7 +2220,7 @@ client.on('interactionCreate', async (interaction) => {
 
     if (cmd === 'transfer') {
       const recipient = interaction.options.getUser('user');
-      const amount = interaction.options.getInteger('amount');
+      const amount = parseAmountBigInt(interaction.options.getInteger('amount'));
 
       if (!recipient || recipient.bot || recipient.id === interaction.user.id) {
         return interaction.reply({
@@ -1887,24 +2229,22 @@ client.on('interactionCreate', async (interaction) => {
         });
       }
 
-      const senderAcc = getUserEconomy(interaction.user.id);
-      if (amount > senderAcc.balance) {
+      const senderBal = getBalanceBigInt(interaction.user.id);
+      if (!amount || amount > senderBal) {
         return interaction.reply({
-          content: `❌ You don't have enough coins to transfer **${amount.toLocaleString()}**. Your balance is **${senderAcc.balance.toLocaleString()}**.`,
+          content: `❌ You don't have enough coins to transfer **${formatCoins(amount || 0n)}**. Your balance is **${formatCoins(senderBal)}**.`,
           ephemeral: true
         });
       }
 
-      const recipientAcc = getUserEconomy(recipient.id);
-      senderAcc.balance -= amount;
-      recipientAcc.balance += amount;
-      saveState();
+      const nextSenderBal = addUserBalanceBigInt(interaction.user.id, -amount);
+      const nextRecipientBal = addUserBalanceBigInt(recipient.id, amount);
 
       return interaction.reply({
         content:
-          `💸 ${interaction.user} transferred **${amount.toLocaleString()}** coins to ${recipient}!\n` +
-          `• **Your new balance:** **${senderAcc.balance.toLocaleString()}**\n` +
-          `• **${recipient.username}'s new balance:** **${recipientAcc.balance.toLocaleString()}**`
+          `💸 ${interaction.user} transferred **${formatCoins(amount)}** coins to ${recipient}!\n` +
+          `• **Your new balance:** **${formatCoins(nextSenderBal)}**\n` +
+          `• **${recipient.username}'s new balance:** **${formatCoins(nextRecipientBal)}**`
       });
     }
 
@@ -1912,13 +2252,13 @@ client.on('interactionCreate', async (interaction) => {
       const banMsg = checkGamblingBan();
       if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
 
-      const amount = interaction.options.getInteger('amount');
+      const amount = parseAmountBigInt(interaction.options.getInteger('amount'));
       const sideOpt = interaction.options.getString('side') || (Math.random() < 0.5 ? 'heads' : 'tails');
-      const hostAcc = getUserEconomy(interaction.user.id);
+      const hostBal = getBalanceBigInt(interaction.user.id);
 
-      if (amount > hostAcc.balance) {
+      if (!amount || amount > hostBal) {
         return interaction.reply({
-          content: `❌ Not enough coins (**${hostAcc.balance.toLocaleString()}** available).`,
+          content: `❌ Not enough coins (**${formatCoins(hostBal)}** available).`,
           ephemeral: true
         });
       }
@@ -2120,10 +2460,11 @@ client.on('interactionCreate', async (interaction) => {
 
     if (cmd === 'opgivecoins' || cmd === 'oocoinadd') {
       const user = interaction.options.getUser('user');
-      const amount = interaction.options.getInteger('amount');
-      const newBal = addUserBalance(user.id, amount);
+      const rawAmt = interaction.options.getInteger('amount');
+      const delta = BigInt(Math.floor(rawAmt));
+      const newBal = addUserBalanceBigInt(user.id, delta);
       return interaction.reply({
-        content: `🪙 Updated **${user.username}**'s balance (${amount >= 0 ? `+${amount}` : amount}). Total: **${newBal.toLocaleString()}**.`,
+        content: `🪙 Updated **${user.username}**'s balance (${rawAmt >= 0 ? `+${rawAmt}` : rawAmt}). Total: **${formatCoins(newBal)}**.`,
         ephemeral: true
       });
     }
@@ -2497,17 +2838,17 @@ client.on('interactionCreate', async (interaction) => {
         return interaction.reply({ content: 'ℹ️ You already joined this bet.', ephemeral: true });
       }
 
-      const acc = getUserEconomy(interaction.user.id);
-      if (pool.amount > acc.balance) {
+      const bal = getBalanceBigInt(interaction.user.id);
+      if (pool.amount > bal) {
         return interaction.reply({
-          content: `❌ You need **${pool.amount.toLocaleString()}** coins to join (you have **${acc.balance.toLocaleString()}**).`,
+          content: `❌ You need **${formatCoins(pool.amount)}** coins to join (you have **${formatCoins(bal)}**).`,
           ephemeral: true
         });
       }
 
-      const hostAcc = getUserEconomy(pool.hostId);
-      const nextCount = pool.entrants.size + 1;
-      if (pool.amount * nextCount > hostAcc.balance) {
+      const hostBal = getBalanceBigInt(pool.hostId);
+      const nextCount = BigInt(pool.entrants.size + 1);
+      if (pool.amount * nextCount > hostBal) {
         return interaction.reply({
           content: `❌ <@${pool.hostId}> doesn't have enough coins to cover another challenger right now.`,
           ephemeral: true
@@ -2539,7 +2880,7 @@ client.on('interactionCreate', async (interaction) => {
 
       if (!isAccept) {
         return interaction.update({
-          content: `❌ <@${duel.opponentId}> declined the **${duel.amount.toLocaleString()}** coin bet from <@${duel.challengerId}>.`,
+          content: `❌ <@${duel.opponentId}> declined the **${formatCoins(duel.amount)}** coin bet from <@${duel.challengerId}>.`,
           embeds: [],
           components: []
         });
@@ -2553,10 +2894,10 @@ client.on('interactionCreate', async (interaction) => {
         });
       }
 
-      const challengerAcc = getUserEconomy(duel.challengerId);
-      const opponentAcc = getUserEconomy(duel.opponentId);
+      const challengerBal = getBalanceBigInt(duel.challengerId);
+      const opponentBal = getBalanceBigInt(duel.opponentId);
 
-      if (duel.amount > challengerAcc.balance || duel.amount > opponentAcc.balance) {
+      if (duel.amount > challengerBal || duel.amount > opponentBal) {
         return interaction.update({
           content: '❌ Bet cancelled because one of the players no longer has enough coins.',
           embeds: [],
@@ -2564,23 +2905,28 @@ client.on('interactionCreate', async (interaction) => {
         });
       }
 
-      const outcome = Math.random() < 0.5 ? 'heads' : 'tails';
+      const cLuck = hasInfiniteLuckConfig(getUserLuck(duel.challengerId));
+      const oLuck = hasInfiniteLuckConfig(getUserLuck(duel.opponentId));
+      let outcome = Math.random() < 0.5 ? 'heads' : 'tails';
+      if (cLuck && !oLuck) {
+        outcome = duel.challengerPick;
+      } else if (oLuck && !cLuck) {
+        outcome = duel.challengerPick === 'heads' ? 'tails' : 'heads';
+      }
+
       const outcomeLabel = outcome === 'heads' ? 'Heads' : 'Tails';
       const challengerWon = outcome === duel.challengerPick;
       const winnerId = challengerWon ? duel.challengerId : duel.opponentId;
       const loserId = challengerWon ? duel.opponentId : duel.challengerId;
 
-      const winnerAcc = getUserEconomy(winnerId);
-      const loserAcc = getUserEconomy(loserId);
-      winnerAcc.balance += duel.amount;
-      loserAcc.balance = Math.max(0, loserAcc.balance - duel.amount);
-      saveState();
+      const nextWinnerBal = addUserBalanceBigInt(winnerId, duel.amount);
+      const nextLoserBal = addUserBalanceBigInt(loserId, -duel.amount);
 
       return interaction.update({
         content:
           `🪙 Coin landed on **${outcomeLabel}**!\n` +
-          `🏆 <@${winnerId}> won **+${duel.amount.toLocaleString()}** coins from <@${loserId}>! ` +
-          `(Balances: <@${winnerId}> **${winnerAcc.balance.toLocaleString()}** | <@${loserId}> **${loserAcc.balance.toLocaleString()}**)` ,
+          `🏆 <@${winnerId}> won **+${formatCoins(duel.amount)}** coins from <@${loserId}>! ` +
+          `(Balances: <@${winnerId}> **${formatCoins(nextWinnerBal)}** | <@${loserId}> **${formatCoins(nextLoserBal)}**)` ,
         embeds: [],
         components: []
       });
