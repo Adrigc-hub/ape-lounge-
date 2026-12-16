@@ -15,7 +15,8 @@ const {
   ModalBuilder,
   TextInputBuilder,
   TextInputStyle,
-  ChannelType
+  ChannelType,
+  MessageFlags
 } = require('discord.js');
 
 const TOKEN = process.env.TOKEN;
@@ -23,9 +24,16 @@ const CLIENT_ID = process.env.CLIENT_ID;
 const GUILD_ID = process.env.GUILD_ID;
 
 if (!TOKEN || !CLIENT_ID) {
-  console.error('Missing TOKEN or CLIENT_ID in environment variables.');
+  console.error('Falta TOKEN o CLIENT_ID en las variables de entorno.');
   process.exit(1);
 }
+
+process.on('unhandledRejection', (err) => {
+  console.error('UnhandledRejection:', err);
+});
+process.on('uncaughtException', (err) => {
+  console.error('UncaughtException:', err);
+});
 
 const DATA_FILE = path.join(__dirname, 'bot_data.json');
 const ECONOMY_BACKUP_FILE = path.join(__dirname, 'economy_backup.json');
@@ -166,8 +174,9 @@ function syncGrantedUsersToState() {
 
 async function fetchFreshMember(guild, userId) {
   if (!guild || !userId) return null;
-  const fetched = await guild.members.fetch({ user: userId, force: true }).catch(() => null);
-  return fetched || guild.members.cache.get(userId) || null;
+  const cached = guild.members.cache.get(userId);
+  if (cached) return cached;
+  return guild.members.fetch(userId).catch(() => null);
 }
 
 function hasStaffRoleName(member) {
@@ -217,11 +226,7 @@ function getUserEconomy(userId) {
   }
   const entry = persistedState.economy[userId];
   const parsedBal = parseBigIntAmount(entry.balance);
-  if (parsedBal === null) {
-    entry.balance = STARTING_BALANCE.toString();
-  } else {
-    entry.balance = parsedBal.toString();
-  }
+  entry.balance = parsedBal === null ? STARTING_BALANCE.toString() : parsedBal.toString();
   if (typeof entry.lastDaily !== 'number') entry.lastDaily = 0;
   if (typeof entry.luckPercent !== 'number') entry.luckPercent = null;
   if (typeof entry.godMode !== 'boolean') entry.godMode = false;
@@ -278,7 +283,6 @@ function rollWin(userId, baseChance) {
   return Math.random() < harderChance;
 }
 
-// Simulates one automatic gambling round and applies balance changes
 function simulateAutoGambleRound(userId, betBig) {
   const games = [
     { name: 'Coinflip', chance: 0.5, multNum: 2, multDen: 1 },
@@ -305,10 +309,9 @@ function simulateAutoGambleRound(userId, betBig) {
     const netProfit = totalReturn > betBig ? totalReturn - betBig : betBig;
     const newBal = addUserBalance(userId, netProfit);
     return { won: true, game: picked.name, delta: netProfit, newBal };
-  } else {
-    const newBal = addUserBalance(userId, -betBig);
-    return { won: false, game: picked.name, delta: -betBig, newBal };
   }
+  const newBal = addUserBalance(userId, -betBig);
+  return { won: false, game: picked.name, delta: -betBig, newBal };
 }
 
 async function stopOfflineGamblingSession(userId, stopReason = 'Activity detected') {
@@ -476,9 +479,7 @@ async function settlePoolBet(interaction, poolId) {
   activePoolBets.delete(poolId);
 
   const betAmt = parseBigIntAmount(pool.amount) ?? 0n;
-  const validEntrants = Array.from(pool.entrants).filter(
-    (userId) => getBalance(userId) >= betAmt
-  );
+  const validEntrants = Array.from(pool.entrants).filter((userId) => getBalance(userId) >= betAmt);
   const hostBal = getBalance(pool.hostId);
   const maxAffordableHost = betAmt > 0n ? Number(hostBal / betAmt) : 0;
   const finalEntrants = validEntrants.slice(0, Math.max(0, maxAffordableHost));
@@ -936,12 +937,12 @@ async function executeGamblingGame(interaction, gameKey, amountBig) {
   const userId = interaction.user.id;
   const bal = getBalance(userId);
   if (amountBig <= 0n) {
-    return interaction.reply({ content: '❌ Bet amount must be greater than 0.', ephemeral: true });
+    return interaction.reply({ content: '❌ Bet amount must be greater than 0.', flags: MessageFlags.Ephemeral });
   }
   if (amountBig > bal) {
     return interaction.reply({
       content: `❌ Not enough coins. Your balance is **${formatCoins(bal)}**.`,
-      ephemeral: true
+      flags: MessageFlags.Ephemeral
     });
   }
 
@@ -1260,7 +1261,7 @@ const commandBuilders = [
   new SlashCommandBuilder().setName('godmode').setDescription('[Staff] Toggle God Mode'),
   new SlashCommandBuilder()
     .setName('coins')
-    .setDescription('[Staff] Add, remove, or set any amount of coins for a user (supports huge numbers)')
+    .setDescription('[Staff] Add, remove, or set any amount of coins for a user')
     .addStringOption((opt) =>
       opt
         .setName('action')
@@ -1274,7 +1275,7 @@ const commandBuilders = [
     )
     .addUserOption((opt) => opt.setName('user').setDescription('Target user').setRequired(true))
     .addStringOption((opt) =>
-      opt.setName('amount').setDescription('Any positive integer amount (no size limit)').setRequired(true)
+      opt.setName('amount').setDescription('Any positive integer amount').setRequired(true)
     ),
   new SlashCommandBuilder()
     .setName('money')
@@ -1571,7 +1572,7 @@ const commandBuilders = [
     .addIntegerOption((opt) => opt.setName('minutes').setDescription('Timeout duration in minutes (default 5)'))
 ];
 
-const commandsJSON = commandBuilders.map((c) => c.toJSON());
+const commandsJSON = commandBuilders.slice(0, 100).map((c) => c.toJSON());
 
 const client = new Client({
   intents: [
@@ -1585,7 +1586,7 @@ const client = new Client({
   partials: [Partials.Message, Partials.Channel, Partials.Reaction]
 });
 
-client.once('ready', async () => {
+client.once('clientReady', async () => {
   const panelsCount = Object.keys(persistedState.reactionPanels || {}).length;
   console.log(`Logged in as ${client.user.tag} | Loaded reaction role panels: ${panelsCount}`);
   startVideoWatcher10s();
@@ -1605,7 +1606,6 @@ client.once('ready', async () => {
   }
 });
 
-// Stop offline auto-gamble as soon as the user types any message
 client.on('messageCreate', async (message) => {
   if (!message || message.author?.bot) return;
   const userId = message.author.id;
@@ -1692,1047 +1692,1058 @@ client.on('messageReactionRemove', async (reaction, user) => {
 });
 
 client.on('interactionCreate', async (interaction) => {
-  processLoansTick(Date.now());
+  try {
+    processLoansTick(Date.now());
 
-  // Stop offline auto-gamble if user runs any command or clicks any interaction
-  if (interaction.user && offlineGamblingSessions.has(interaction.user.id)) {
-    const isStartingOffline =
-      interaction.isChatInputCommand() &&
-      interaction.commandName === 'gamble' &&
-      interaction.options.getSubcommand(false) === 'offline';
-    if (!isStartingOffline) {
-      await stopOfflineGamblingSession(interaction.user.id, 'You used a command');
-    }
-  }
-
-  const actorMember = interaction.guild ? await fetchFreshMember(interaction.guild, interaction.user.id) : null;
-
-  if (interaction.isChatInputCommand()) {
-    const cmd = interaction.commandName;
-
-    if (cmd === 'a') {
-      return interaction.reply({ content: 'a' }).catch(() => {});
-    }
-
-    if (cmd === 'money') {
-      const sub = interaction.options.getSubcommand();
-      if (sub === 'leaderboard') {
-        const entries = Object.entries(persistedState.economy || {})
-          .map(([uid, data]) => ({
-            userId: uid,
-            balance: parseBigIntAmount(data?.balance) ?? 0n
-          }))
-          .sort((a, b) => (b.balance > a.balance ? 1 : b.balance < a.balance ? -1 : 0));
-
-        if (entries.length === 0) {
-          return interaction.reply({ content: '🪙 No economy records yet.' });
-        }
-
-        const medals = ['🥇', '🥈', '🥉'];
-        const top10 = entries.slice(0, 10);
-        const lines = top10.map((entry, idx) => {
-          const rankLabel = medals[idx] || `**#${idx + 1}**`;
-          return `${rankLabel} <@${entry.userId}> — **${formatCoins(entry.balance)}** coins`;
-        });
-
-        const callerRank = entries.findIndex((e) => e.userId === interaction.user.id);
-        const callerBal = getBalance(interaction.user.id);
-        const footerText =
-          callerRank >= 0
-            ? `Your rank: #${callerRank + 1} (${formatCoins(callerBal)} coins)`
-            : `Your balance: ${formatCoins(callerBal)} coins`;
-
-        const embed = new EmbedBuilder()
-          .setTitle('🏆 Money Leaderboard — Top 10')
-          .setDescription(lines.join('\n'))
-          .setColor(0xf1c40f)
-          .setFooter({ text: footerText });
-
-        return interaction.reply({ embeds: [embed] });
+    if (interaction.user && offlineGamblingSessions.has(interaction.user.id)) {
+      const isStartingOffline =
+        interaction.isChatInputCommand() &&
+        interaction.commandName === 'gamble' &&
+        interaction.options.getSubcommand(false) === 'offline';
+      if (!isStartingOffline) {
+        await stopOfflineGamblingSession(interaction.user.id, 'You used a command');
       }
     }
 
-    if (cmd === 'gamble') {
-      const sub = interaction.options.getSubcommand();
-      if (sub === 'offline') {
+    const actorMember = interaction.guild ? await fetchFreshMember(interaction.guild, interaction.user.id) : null;
+
+    if (interaction.isChatInputCommand()) {
+      const cmd = interaction.commandName;
+
+      if (cmd === 'a') {
+        return interaction.reply({ content: 'a' }).catch(() => {});
+      }
+
+      if (cmd === 'money') {
+        const sub = interaction.options.getSubcommand();
+        if (sub === 'leaderboard') {
+          const entries = Object.entries(persistedState.economy || {})
+            .map(([uid, data]) => ({
+              userId: uid,
+              balance: parseBigIntAmount(data?.balance) ?? 0n
+            }))
+            .sort((a, b) => (b.balance > a.balance ? 1 : b.balance < a.balance ? -1 : 0));
+
+          if (entries.length === 0) {
+            return interaction.reply({ content: '🪙 No economy records yet.' });
+          }
+
+          const medals = ['🥇', '🥈', '🥉'];
+          const top10 = entries.slice(0, 10);
+          const lines = top10.map((entry, idx) => {
+            const rankLabel = medals[idx] || `**#${idx + 1}**`;
+            return `${rankLabel} <@${entry.userId}> — **${formatCoins(entry.balance)}** coins`;
+          });
+
+          const callerRank = entries.findIndex((e) => e.userId === interaction.user.id);
+          const callerBal = getBalance(interaction.user.id);
+          const footerText =
+            callerRank >= 0
+              ? `Your rank: #${callerRank + 1} (${formatCoins(callerBal)} coins)`
+              : `Your balance: ${formatCoins(callerBal)} coins`;
+
+          const embed = new EmbedBuilder()
+            .setTitle('🏆 Money Leaderboard — Top 10')
+            .setDescription(lines.join('\n'))
+            .setColor(0xf1c40f)
+            .setFooter({ text: footerText });
+
+          return interaction.reply({ embeds: [embed] });
+        }
+      }
+
+      if (cmd === 'gamble') {
+        const sub = interaction.options.getSubcommand();
+        if (sub === 'offline') {
+          const ban = getActiveGamblingBan(interaction.user.id, Date.now());
+          if (ban) {
+            return interaction.reply({
+              content: `🚫 You are **black listed from gambling** for **${formatTimeAgo(ban.expiresAt - Date.now())}**.`,
+              flags: MessageFlags.Ephemeral
+            });
+          }
+
+          const betBig = parseBigIntAmount(interaction.options.getString('amount'));
+          if (!betBig || betBig <= 0n) {
+            return interaction.reply({ content: '❌ Enter a valid positive integer amount.', flags: MessageFlags.Ephemeral });
+          }
+
+          const startBalance = getBalance(interaction.user.id);
+          if (betBig > startBalance) {
+            return interaction.reply({
+              content: `❌ Not enough coins. Your balance is **${formatCoins(startBalance)}**.`,
+              flags: MessageFlags.Ephemeral
+            });
+          }
+
+          if (offlineGamblingSessions.has(interaction.user.id)) {
+            await stopOfflineGamblingSession(interaction.user.id, 'Restarted offline gamble');
+          }
+
+          const session = {
+            userId: interaction.user.id,
+            channelId: interaction.channelId,
+            betBig,
+            startBalance,
+            rounds: 0,
+            wins: 0,
+            losses: 0,
+            stopped: false,
+            timer: null
+          };
+
+          session.timer = setInterval(async () => {
+            if (session.stopped) return;
+            const activeBan = getActiveGamblingBan(session.userId, Date.now());
+            if (activeBan) {
+              await stopOfflineGamblingSession(session.userId, 'Gambling blacklist triggered');
+              return;
+            }
+
+            const currentBal = getBalance(session.userId);
+            if (currentBal < session.betBig) {
+              await stopOfflineGamblingSession(session.userId, 'Insufficient balance for next bet');
+              return;
+            }
+
+            const res = simulateAutoGambleRound(session.userId, session.betBig);
+            session.rounds += 1;
+            if (res.won) session.wins += 1;
+            else session.losses += 1;
+
+            if (res.newBal < session.betBig) {
+              await stopOfflineGamblingSession(session.userId, 'Ran out of coins for next round');
+            }
+          }, 3000);
+
+          offlineGamblingSessions.set(interaction.user.id, session);
+
+          return interaction.reply({
+            content:
+              `🤖 **Offline Auto-Gamble Started!**\n` +
+              `• **Bet per round:** **${formatCoins(betBig)}** coins (every 3s)\n` +
+              `• **Starting balance:** **${formatCoins(startBalance)}** coins\n` +
+              `• **How to stop:** Just type any message or run any `/` command and it will automatically stop and show your results!`
+          });
+        }
+      }
+
+      if (cmd === 'luck') {
+        if (!isStaff(actorMember)) {
+          return interaction.reply({ content: '🚫 Solo staff puede usar `/luck`.', flags: MessageFlags.Ephemeral });
+        }
+        const pct = interaction.options.getInteger('percent');
+        const targetUser = interaction.options.getUser('user') || interaction.user;
+        setLuckPercent(targetUser.id, pct);
+        return interaction.reply({
+          content: `🍀 Luck set to **${pct}%** for ${targetUser}.`,
+          flags: MessageFlags.Ephemeral
+        });
+      }
+
+      if (cmd === 'godmode') {
+        if (!isStaff(actorMember)) {
+          return interaction.reply({ content: '🚫 Solo staff puede usar `/godmode`.', flags: MessageFlags.Ephemeral });
+        }
+        const next = !isGodMode(interaction.user.id);
+        setGodMode(interaction.user.id, next);
+        return interaction.reply({
+          content: `⚡ God Mode ${next ? '**ENABLED**' : '**DISABLED**'} for ${interaction.user}.`,
+          flags: MessageFlags.Ephemeral
+        });
+      }
+
+      if (cmd === 'coins') {
+        if (!isStaff(actorMember)) {
+          return interaction.reply({ content: '🚫 Solo staff puede usar `/coins`.', flags: MessageFlags.Ephemeral });
+        }
+        const action = interaction.options.getString('action');
+        const targetUser = interaction.options.getUser('user');
+        const rawAmount = interaction.options.getString('amount');
+        const parsedAmount = parseBigIntAmount(rawAmount);
+        if (parsedAmount === null) {
+          return interaction.reply({
+            content: '❌ Ingresa un número entero válido (solo dígitos).',
+            flags: MessageFlags.Ephemeral
+          });
+        }
+
+        let nextBal = getBalance(targetUser.id);
+        if (action === 'add') {
+          nextBal = addUserBalance(targetUser.id, parsedAmount);
+        } else if (action === 'remove') {
+          nextBal = addUserBalance(targetUser.id, -parsedAmount);
+        } else {
+          nextBal = setBalance(targetUser.id, parsedAmount);
+        }
+
+        return interaction.reply({
+          content: `💰 Acción **${action.toUpperCase()}** aplicada a ${targetUser}: **${formatCoins(parsedAmount)}**.\n• **Nuevo balance:** **${formatCoins(nextBal)}** coins.`,
+          flags: MessageFlags.Ephemeral
+        });
+      }
+
+      if (cmd === 'unblacklist') {
+        if (!isStaff(actorMember)) {
+          return interaction.reply({ content: '🚫 Solo staff puede usar `/unblacklist`.', flags: MessageFlags.Ephemeral });
+        }
+        const targetUser = interaction.options.getUser('user');
+        delete persistedState.gamblingBlacklist[targetUser.id];
+        saveState();
+        await removeBlacklistRoleInGuilds(targetUser.id, `Unblacklisted by ${interaction.user.tag}`);
+        return interaction.reply({
+          content: `✅ **${targetUser.tag}** ha sido quitado de la blacklist de apuestas.`,
+          flags: MessageFlags.Ephemeral
+        });
+      }
+
+      if (cmd === 'role') {
+        const sub = interaction.options.getSubcommand();
+        if (sub === 'create') {
+          if (!isStaff(actorMember)) {
+            return interaction.reply({ content: '🚫 Solo staff puede usar `/role create`.', flags: MessageFlags.Ephemeral });
+          }
+          if (!interaction.guild) {
+            return interaction.reply({ content: '❌ Este comando solo funciona dentro de un servidor.', flags: MessageFlags.Ephemeral });
+          }
+          const me = interaction.guild.members.me || (await interaction.guild.members.fetchMe().catch(() => null));
+          if (!me || !me.permissions.has(PermissionFlagsBits.ManageRoles)) {
+            return interaction.reply({ content: '❌ Necesito el permiso **Manage Roles** para crear roles.', flags: MessageFlags.Ephemeral });
+          }
+
+          const roleName = interaction.options.getString('name').trim();
+          const colorRaw = interaction.options.getString('color')?.trim();
+          const desiredPos = interaction.options.getInteger('position');
+
+          const roleOptions = {
+            name: roleName,
+            reason: `Created via /role create by ${interaction.user.tag}`
+          };
+          if (colorRaw) {
+            roleOptions.color = colorRaw;
+          }
+
+          const createdRole = await interaction.guild.roles.create(roleOptions).catch(() => null);
+          if (!createdRole) {
+            return interaction.reply({ content: '❌ No se pudo crear el rol. Revisa el color o mis permisos.', flags: MessageFlags.Ephemeral });
+          }
+
+          if (desiredPos) {
+            const maxSafePos = Math.max(1, me.roles.highest.position - 1);
+            const targetPos = Math.min(desiredPos, maxSafePos);
+            await createdRole.setPosition(targetPos).catch(() => {});
+          }
+
+          persistedState.managedRoles[createdRole.id] = {
+            guildId: interaction.guild.id,
+            roleId: createdRole.id,
+            createdBy: interaction.user.id,
+            createdAt: Date.now()
+          };
+          saveState();
+
+          return interaction.reply({
+            content:
+              `✅ Rol ${createdRole} creado.\n` +
+              `🔒 **Integración activa:** solo usuarios que tengan ${createdRole} o un rol superior pueden modificarlo.`,
+            flags: MessageFlags.Ephemeral
+          });
+        }
+      }
+
+      const checkGamblingBan = () => {
         const ban = getActiveGamblingBan(interaction.user.id, Date.now());
         if (ban) {
+          return `🚫 You are **black listed from gambling** for failing to repay a loan within 1 hour. Time left: **${formatTimeAgo(ban.expiresAt - Date.now())}**.`;
+        }
+        return null;
+      };
+
+      if (cmd === 'balance') {
+        const bal = getBalance(interaction.user.id);
+        const activeLoan = persistedState.loans[interaction.user.id];
+        const ban = getActiveGamblingBan(interaction.user.id, Date.now());
+        let extra = '';
+        if (activeLoan) {
+          extra += `\n🏦 **Active Loan:** **${formatCoins(activeLoan.amountOwed)}** coins (+5% every 5m, due in **${formatTimeAgo(Math.max(1000, activeLoan.expiresAt - Date.now()))}**)`;
+        }
+        if (ban) {
+          extra += `\n🚫 **Gambling Ban:** **${BLACKLIST_ROLE_NAME}** (**${formatTimeAgo(Math.max(1000, ban.expiresAt - Date.now()))}** left)`;
+        }
+        return interaction.reply({ content: `🪙 **${interaction.user.username}** has **${formatCoins(bal)}** coins.${extra}` });
+      }
+
+      if (cmd === 'daily') {
+        const acc = getUserEconomy(interaction.user.id);
+        const now = Date.now();
+        const remaining = DAILY_COOLDOWN_MS - (now - acc.lastDaily);
+        if (remaining > 0) {
           return interaction.reply({
-            content: `🚫 You are **black listed from gambling** for **${formatTimeAgo(ban.expiresAt - Date.now())}**.`,
-            ephemeral: true
+            content: `⏳ You already claimed your daily reward. Come back in **${formatTimeAgo(remaining)}**.`,
+            flags: MessageFlags.Ephemeral
           });
         }
+        acc.lastDaily = now;
+        const nextBal = addUserBalance(interaction.user.id, DAILY_REWARD);
+        return interaction.reply({
+          content: `🎁 Claimed **+${formatCoins(DAILY_REWARD)}** coins! Current balance: **${formatCoins(nextBal)}** coins.`
+        });
+      }
 
-        const betBig = parseBigIntAmount(interaction.options.getString('amount'));
-        if (!betBig || betBig <= 0n) {
-          return interaction.reply({ content: '❌ Enter a valid positive integer amount.', ephemeral: true });
-        }
-
-        const startBalance = getBalance(interaction.user.id);
-        if (betBig > startBalance) {
+      if (cmd === 'loan') {
+        const banMsg = checkGamblingBan();
+        if (banMsg) return interaction.reply({ content: banMsg, flags: MessageFlags.Ephemeral });
+        if (persistedState.loans[interaction.user.id]) {
+          const owed = persistedState.loans[interaction.user.id].amountOwed;
           return interaction.reply({
-            content: `❌ Not enough coins. Your balance is **${formatCoins(startBalance)}**.`,
-            ephemeral: true
+            content: `❌ You already have an active loan of **${formatCoins(owed)}** coins. Repay it first with \`/repay\`.`,
+            flags: MessageFlags.Ephemeral
           });
         }
-
-        if (offlineGamblingSessions.has(interaction.user.id)) {
-          await stopOfflineGamblingSession(interaction.user.id, 'Restarted offline gamble');
+        const amountBig = parseBigIntAmount(interaction.options.getString('amount'));
+        if (!amountBig || amountBig <= 0n) {
+          return interaction.reply({ content: '❌ Enter a valid positive integer amount.', flags: MessageFlags.Ephemeral });
         }
-
-        const session = {
-          userId: interaction.user.id,
-          channelId: interaction.channelId,
-          betBig,
-          startBalance,
-          rounds: 0,
-          wins: 0,
-          losses: 0,
-          stopped: false,
-          timer: null
+        const now = Date.now();
+        const nextBal = addUserBalance(interaction.user.id, amountBig);
+        persistedState.loans[interaction.user.id] = {
+          principal: amountBig.toString(),
+          amountOwed: amountBig.toString(),
+          createdAt: now,
+          nextInterestAt: now + LOAN_INTEREST_INTERVAL_MS,
+          expiresAt: now + LOAN_DURATION_MS
         };
-
-        session.timer = setInterval(async () => {
-          if (session.stopped) return;
-          const activeBan = getActiveGamblingBan(session.userId, Date.now());
-          if (activeBan) {
-            await stopOfflineGamblingSession(session.userId, 'Gambling blacklist triggered');
-            return;
-          }
-
-          const currentBal = getBalance(session.userId);
-          if (currentBal < session.betBig) {
-            await stopOfflineGamblingSession(session.userId, 'Insufficient balance for next bet');
-            return;
-          }
-
-          const res = simulateAutoGambleRound(session.userId, session.betBig);
-          session.rounds += 1;
-          if (res.won) session.wins += 1;
-          else session.losses += 1;
-
-          if (res.newBal < session.betBig) {
-            await stopOfflineGamblingSession(session.userId, 'Ran out of coins for next round');
-          }
-        }, 3000);
-
-        offlineGamblingSessions.set(interaction.user.id, session);
-
+        saveState();
         return interaction.reply({
           content:
-            `🤖 **Offline Auto-Gamble Started!**\n` +
-            `• **Bet per round:** **${formatCoins(betBig)}** coins (every 3s)\n` +
-            `• **Starting balance:** **${formatCoins(startBalance)}** coins\n` +
-            `• **How to stop:** Just type any message or run any `/` command and it will automatically stop and show your results!`
+            `🏦 Loan approved for **+${formatCoins(amountBig)}** coins! Balance: **${formatCoins(nextBal)}**.\n` +
+            `• **Interest:** **+5%** every **5 minutes**\n` +
+            `• **Deadline:** **1 hour** — if unpaid, you get **${BLACKLIST_ROLE_NAME}** and cannot gamble for **1 day**!`
         });
       }
-    }
 
-    if (cmd === 'luck') {
-      if (!isStaff(actorMember)) {
-        return interaction.reply({ content: '🚫 Solo staff puede usar `/luck`.', ephemeral: true });
-      }
-      const pct = interaction.options.getInteger('percent');
-      const targetUser = interaction.options.getUser('user') || interaction.user;
-      setLuckPercent(targetUser.id, pct);
-      return interaction.reply({
-        content: `🍀 Luck set to **${pct}%** for ${targetUser}.`,
-        ephemeral: true
-      });
-    }
+      if (cmd === 'repay') {
+        const loan = persistedState.loans[interaction.user.id];
+        if (!loan) return interaction.reply({ content: 'ℹ️ You do not have an active loan.', flags: MessageFlags.Ephemeral });
 
-    if (cmd === 'godmode') {
-      if (!isStaff(actorMember)) {
-        return interaction.reply({ content: '🚫 Solo staff puede usar `/godmode`.', ephemeral: true });
-      }
-      const next = !isGodMode(interaction.user.id);
-      setGodMode(interaction.user.id, next);
-      return interaction.reply({
-        content: `⚡ God Mode ${next ? '**ENABLED**' : '**DISABLED**'} for ${interaction.user}.`,
-        ephemeral: true
-      });
-    }
+        const owed = parseBigIntAmount(loan.amountOwed) ?? 0n;
+        const bal = getBalance(interaction.user.id);
+        const requestedRaw = interaction.options.getString('amount');
+        const requested = requestedRaw ? parseBigIntAmount(requestedRaw) : null;
+        if (requestedRaw && (!requested || requested <= 0n)) {
+          return interaction.reply({ content: '❌ Enter a valid positive integer amount.', flags: MessageFlags.Ephemeral });
+        }
+        const targetPay = requested && requested < owed ? requested : owed;
 
-    if (cmd === 'coins') {
-      if (!isStaff(actorMember)) {
-        return interaction.reply({ content: '🚫 Solo staff puede usar `/coins`.', ephemeral: true });
-      }
-      const action = interaction.options.getString('action');
-      const targetUser = interaction.options.getUser('user');
-      const rawAmount = interaction.options.getString('amount');
-      const parsedAmount = parseBigIntAmount(rawAmount);
-      if (parsedAmount === null) {
+        if (targetPay > bal) {
+          return interaction.reply({
+            content: `❌ You only have **${formatCoins(bal)}** coins (owed: **${formatCoins(owed)}**).`,
+            flags: MessageFlags.Ephemeral
+          });
+        }
+
+        const nextBal = addUserBalance(interaction.user.id, -targetPay);
+        const remainingDebt = owed - targetPay;
+        if (remainingDebt <= 0n) {
+          delete persistedState.loans[interaction.user.id];
+          saveState();
+          return interaction.reply({
+            content: `✅ Loan fully repaid (**-${formatCoins(targetPay)}** coins)! Remaining balance: **${formatCoins(nextBal)}**.`
+          });
+        }
+        loan.amountOwed = remainingDebt.toString();
+        saveState();
         return interaction.reply({
-          content: '❌ Ingresa un número entero válido (solo dígitos).',
-          ephemeral: true
+          content: `💳 Repaid **${formatCoins(targetPay)}** coins. Remaining loan: **${formatCoins(remainingDebt)}** | Balance: **${formatCoins(nextBal)}**.`
         });
       }
 
-      let nextBal = getBalance(targetUser.id);
-      if (action === 'add') {
-        nextBal = addUserBalance(targetUser.id, parsedAmount);
-      } else if (action === 'remove') {
-        nextBal = addUserBalance(targetUser.id, -parsedAmount);
-      } else {
-        nextBal = setBalance(targetUser.id, parsedAmount);
+      const gamblingGames = [
+        'coinflip',
+        'slots',
+        'dice',
+        'roulette',
+        'crash',
+        'blackjack',
+        'highlow',
+        'mines',
+        'tower',
+        'wheel',
+        'scratch',
+        'rps',
+        'limbo',
+        'keno',
+        'plinko',
+        'baccarat',
+        'jackpot'
+      ];
+
+      if (cmd === 'random_gamble') {
+        const banMsg = checkGamblingBan();
+        if (banMsg) return interaction.reply({ content: banMsg, flags: MessageFlags.Ephemeral });
+        const amountBig = parseBigIntAmount(interaction.options.getString('amount'));
+        if (!amountBig || amountBig <= 0n) {
+          return interaction.reply({ content: '❌ Enter a valid positive integer amount.', flags: MessageFlags.Ephemeral });
+        }
+        const chosenGame = gamblingGames[Math.floor(Math.random() * gamblingGames.length)];
+        return executeGamblingGame(interaction, chosenGame, amountBig);
       }
 
-      return interaction.reply({
-        content: `💰 Acción **${action.toUpperCase()}** aplicada a ${targetUser}: **${formatCoins(parsedAmount)}**.\n• **Nuevo balance:** **${formatCoins(nextBal)}** coins.`,
-        ephemeral: true
-      });
-    }
-
-    if (cmd === 'unblacklist') {
-      if (!isStaff(actorMember)) {
-        return interaction.reply({ content: '🚫 Solo staff puede usar `/unblacklist`.', ephemeral: true });
+      if (gamblingGames.includes(cmd)) {
+        const banMsg = checkGamblingBan();
+        if (banMsg) return interaction.reply({ content: banMsg, flags: MessageFlags.Ephemeral });
+        const amountBig = parseBigIntAmount(interaction.options.getString('amount'));
+        if (!amountBig || amountBig <= 0n) {
+          return interaction.reply({ content: '❌ Enter a valid positive integer amount.', flags: MessageFlags.Ephemeral });
+        }
+        return executeGamblingGame(interaction, cmd, amountBig);
       }
-      const targetUser = interaction.options.getUser('user');
-      delete persistedState.gamblingBlacklist[targetUser.id];
-      saveState();
-      await removeBlacklistRoleInGuilds(targetUser.id, `Unblacklisted by ${interaction.user.tag}`);
-      return interaction.reply({
-        content: `✅ **${targetUser.tag}** ha sido quitado de la blacklist de apuestas.`,
-        ephemeral: true
-      });
-    }
 
-    if (cmd === 'role') {
-      const sub = interaction.options.getSubcommand();
-      if (sub === 'create') {
+      if (cmd === 'duel') {
+        const banMsg = checkGamblingBan();
+        if (banMsg) return interaction.reply({ content: banMsg, flags: MessageFlags.Ephemeral });
+        const opponent = interaction.options.getUser('user');
+        const amountBig = parseBigIntAmount(interaction.options.getString('amount'));
+        const sideOpt = interaction.options.getString('side') || (Math.random() < 0.5 ? 'heads' : 'tails');
+
+        if (!amountBig || amountBig <= 0n) {
+          return interaction.reply({ content: '❌ Enter a valid positive integer amount.', flags: MessageFlags.Ephemeral });
+        }
+        if (!opponent || opponent.bot || opponent.id === interaction.user.id) {
+          return interaction.reply({ content: '❌ Pick another real user (not yourself or a bot) to bet against.', flags: MessageFlags.Ephemeral });
+        }
+        if (getActiveGamblingBan(opponent.id, Date.now())) {
+          return interaction.reply({ content: `❌ **${opponent.username}** is currently blacklisted from gambling.`, flags: MessageFlags.Ephemeral });
+        }
+        const challengerBal = getBalance(interaction.user.id);
+        const opponentBal = getBalance(opponent.id);
+        if (amountBig > challengerBal) {
+          return interaction.reply({ content: `❌ You don't have enough coins (**${formatCoins(challengerBal)}** available).`, flags: MessageFlags.Ephemeral });
+        }
+        if (amountBig > opponentBal) {
+          return interaction.reply({ content: `❌ **${opponent.username}** only has **${formatCoins(opponentBal)}** coins.`, flags: MessageFlags.Ephemeral });
+        }
+
+        const duelId = `${interaction.user.id}_${opponent.id}_${Date.now()}`;
+        activeDuels.set(duelId, {
+          challengerId: interaction.user.id,
+          opponentId: opponent.id,
+          amount: amountBig.toString(),
+          challengerPick: sideOpt,
+          expiresAt: Date.now() + DUEL_TIMEOUT_MS
+        });
+
+        const embed = new EmbedBuilder()
+          .setTitle('⚔️ 1v1 Coin Bet Challenge')
+          .setDescription(
+            `${interaction.user} challenges ${opponent} for **${formatCoins(amountBig)}** coins each!\n` +
+            `• **Pot:** **${formatCoins(amountBig * 2n)}** coins\n` +
+            `• **${interaction.user.username}'s pick:** **${sideOpt === 'heads' ? 'Heads' : 'Tails'}**\n` +
+            `• **Expires in:** 60 seconds`
+          )
+          .setColor(0xfee75c);
+
+        const row = new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId(`duel_accept_${duelId}`).setLabel('Accept Bet').setStyle(ButtonStyle.Success),
+          new ButtonBuilder().setCustomId(`duel_decline_${duelId}`).setLabel('Decline').setStyle(ButtonStyle.Danger)
+        );
+
+        setTimeout(() => activeDuels.delete(duelId), DUEL_TIMEOUT_MS + 1000);
+        return interaction.reply({ content: `${opponent}`, embeds: [embed], components: [row] });
+      }
+
+      if (cmd === 'transfer') {
+        const recipient = interaction.options.getUser('user');
+        const amountBig = parseBigIntAmount(interaction.options.getString('amount'));
+        if (!amountBig || amountBig <= 0n) {
+          return interaction.reply({ content: '❌ Enter a valid positive integer amount.', flags: MessageFlags.Ephemeral });
+        }
+        if (!recipient || recipient.bot || recipient.id === interaction.user.id) {
+          return interaction.reply({ content: '❌ Pick another real user (not yourself or a bot) to transfer coins to.', flags: MessageFlags.Ephemeral });
+        }
+        const senderBal = getBalance(interaction.user.id);
+        if (amountBig > senderBal) {
+          return interaction.reply({ content: `❌ You don't have enough coins. Your balance is **${formatCoins(senderBal)}**.`, flags: MessageFlags.Ephemeral });
+        }
+        const nextSenderBal = addUserBalance(interaction.user.id, -amountBig);
+        const nextRecipientBal = addUserBalance(recipient.id, amountBig);
+        return interaction.reply({
+          content:
+            `💸 ${interaction.user} transferred **${formatCoins(amountBig)}** coins to ${recipient}!\n` +
+            `• **Your new balance:** **${formatCoins(nextSenderBal)}**\n` +
+            `• **${recipient.username}'s new balance:** **${formatCoins(nextRecipientBal)}**`
+        });
+      }
+
+      if (cmd === 'poolbet') {
+        const banMsg = checkGamblingBan();
+        if (banMsg) return interaction.reply({ content: banMsg, flags: MessageFlags.Ephemeral });
+        const amountBig = parseBigIntAmount(interaction.options.getString('amount'));
+        if (!amountBig || amountBig <= 0n) {
+          return interaction.reply({ content: '❌ Enter a valid positive integer amount.', flags: MessageFlags.Ephemeral });
+        }
+        const sideOpt = interaction.options.getString('side') || (Math.random() < 0.5 ? 'heads' : 'tails');
+        const hostBal = getBalance(interaction.user.id);
+        if (amountBig > hostBal) {
+          return interaction.reply({ content: `❌ Not enough coins (**${formatCoins(hostBal)}** available).`, flags: MessageFlags.Ephemeral });
+        }
+
+        const poolId = `${interaction.user.id}_${Date.now()}`;
+        const pool = {
+          hostId: interaction.user.id,
+          amount: amountBig.toString(),
+          hostSide: sideOpt,
+          entrants: new Set(),
+          expiresAt: Date.now() + POOLBET_DURATION_MS,
+          settled: false
+        };
+        activePoolBets.set(poolId, pool);
+
+        const row = new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId(`pool_join_${poolId}`).setLabel('Join').setStyle(ButtonStyle.Primary)
+        );
+        await interaction.reply({ embeds: [buildPoolBetEmbed(pool)], components: [row] });
+        setTimeout(() => settlePoolBet(interaction, poolId).catch(() => {}), POOLBET_DURATION_MS);
+        return;
+      }
+
+      if (cmd.startsWith('dm_')) {
+        const targetUser = interaction.options.getUser('user');
+        if (!targetUser || targetUser.bot) {
+          return interaction.reply({ content: '❌ Pick a real user (not a bot).', flags: MessageFlags.Ephemeral });
+        }
+
+        if (cmd === 'dm_ghost') {
+          const customText = interaction.options.getString('text')?.trim();
+          const ghosts = [
+            '👀 *Someone is watching your Discord status from the shadows...*',
+            '👻 *Boo. Did you check behind you?*',
+            '🕯️ *A mysterious message arrived from nowhere...*',
+            '👁️ *We know what you did in general chat...*'
+          ];
+          const msg = customText || ghosts[Math.floor(Math.random() * ghosts.length)];
+          const ok = await targetUser.send(msg).catch(() => null);
+          return interaction.reply({
+            content: ok ? `👻 Sent ghost troll DM to **${targetUser.tag}**.` : `❌ Could not DM **${targetUser.tag}** (DMs closed).`,
+            flags: MessageFlags.Ephemeral
+          });
+        }
+
+        if (cmd === 'dm_fakeban') {
+          const reason = interaction.options.getString('reason') || 'Being way too cool in chat';
+          const serverName = interaction.guild?.name || 'the server';
+          const embed = new EmbedBuilder()
+            .setTitle('🔨 You have been banned (JUST KIDDING)')
+            .setDescription(
+              `You were **permanently banned** from **${serverName}**.\n` +
+              `• **Reason:** ${reason}\n\n` +
+              `*(Relax, it is a prank — you are still in the server!)*`
+            )
+            .setColor(0xed4245);
+          const ok = await targetUser.send({ embeds: [embed] }).catch(() => null);
+          return interaction.reply({
+            content: ok ? `🔨 Sent fake ban troll DM to **${targetUser.tag}**.` : `❌ Could not DM **${targetUser.tag}**.`,
+            flags: MessageFlags.Ephemeral
+          });
+        }
+
+        if (cmd === 'dm_fakenitro') {
+          const embed = new EmbedBuilder()
+            .setTitle('🎁 A WILD NITRO GIFT APPEARED!')
+            .setDescription(
+              `Someone gifted you **Discord Nitro (1 Year)**!\n\n` +
+              `👉 **Claim here:** ||Never gonna give you up, never gonna let you down 😄||`
+            )
+            .setColor(0xf47fff);
+          const ok = await targetUser.send({ embeds: [embed] }).catch(() => null);
+          return interaction.reply({
+            content: ok ? `🎁 Sent fake Nitro troll DM to **${targetUser.tag}**.` : `❌ Could not DM **${targetUser.tag}**.`,
+            flags: MessageFlags.Ephemeral
+          });
+        }
+
+        if (cmd === 'dm_rickroll') {
+          const ok = await targetUser
+            .send(
+              `🎵 **Secret VIP Clip Unlocked:**\n` +
+              `||We're no strangers to love~ You know the rules and so do I~ 🕺🎶||\n` +
+              `https://www.youtube.com/watch?v=dQw4w9WgXcQ`
+            )
+            .catch(() => null);
+          return interaction.reply({
+            content: ok ? `🕺 Rickrolled **${targetUser.tag}** in DMs!` : `❌ Could not DM **${targetUser.tag}**.`,
+            flags: MessageFlags.Ephemeral
+          });
+        }
+
+        if (cmd === 'dm_virus') {
+          const ok = await targetUser
+            .send(
+              `⚠️ **[FAKE SYSTEM ALERT]** ⚠️\n` +
+              `Scanning your Discord profile...\n` +
+              `• **Result:** 99.9% Skill Issue detected 🧠💥\n` +
+              `*(Prank alert — your device is completely fine!)*`
+            )
+            .catch(() => null);
+          return interaction.reply({
+            content: ok ? `⚠️ Sent fake scan troll DM to **${targetUser.tag}**.` : `❌ Could not DM **${targetUser.tag}**.`,
+            flags: MessageFlags.Ephemeral
+          });
+        }
+
+        if (cmd === 'dm_ping') {
+          await interaction.reply({ content: `🔔 Sending 3 quick DM pings to **${targetUser.tag}**...`, flags: MessageFlags.Ephemeral });
+          for (let i = 1; i <= 3; i++) {
+            const ok = await targetUser.send(`🔔 *Ping #${i}* — wake up!`).catch(() => null);
+            if (!ok) break;
+            await sleep(1000);
+          }
+          return;
+        }
+
+        if (cmd === 'dm_fakewarn') {
+          const reason = interaction.options.getString('reason') || 'Forgotting to say hi';
+          const serverName = interaction.guild?.name || 'Server';
+          const embed = new EmbedBuilder()
+            .setTitle(`⚠️ Official Fake Warning — ${serverName}`)
+            .setDescription(`You received **1/3** imaginary warnings.\n• **Reason:** ${reason}\n\n*(100% fake troll warning)*`)
+            .setColor(0xfee75c);
+          const ok = await targetUser.send({ embeds: [embed] }).catch(() => null);
+          return interaction.reply({
+            content: ok ? `⚠️ Sent fake warning DM to **${targetUser.tag}**.` : `❌ Could not DM **${targetUser.tag}**.`,
+            flags: MessageFlags.Ephemeral
+          });
+        }
+
+        if (cmd === 'dm_jumpscare') {
+          const ok = await targetUser
+            .send(`.\n.\n.\n.\n.\n👻💀 **BOO!!** 💀👻\nDid I get you?`)
+            .catch(() => null);
+          return interaction.reply({
+            content: ok ? `💀 Sent jumpscare DM to **${targetUser.tag}**.` : `❌ Could not DM **${targetUser.tag}**.`,
+            flags: MessageFlags.Ephemeral
+          });
+        }
+
+        if (cmd === 'dm_tax') {
+          const ok = await targetUser
+            .send(
+              `🧾 **DISCORD BREATHING TAX INVOICE**\n` +
+              `• **Amount Due:** **999,999,999** imaginary coins\n` +
+              `• **Due Date:** Yesterday\n` +
+              `*(Just trolling you 😄)*`
+            )
+            .catch(() => null);
+          return interaction.reply({
+            content: ok ? `🧾 Sent fake tax bill DM to **${targetUser.tag}**.` : `❌ Could not DM **${targetUser.tag}**.`,
+            flags: MessageFlags.Ephemeral
+          });
+        }
+
+        if (cmd === 'dm_spamemoji') {
+          const pool = ['🤡', '💀', '👻', '🐸', '🍌', '🔥', '🦆', '🎉', '🛸', '🗿'];
+          let wall = '';
+          for (let i = 0; i < 120; i++) wall += pool[Math.floor(Math.random() * pool.length)];
+          const ok = await targetUser.send(wall).catch(() => null);
+          return interaction.reply({
+            content: ok ? `🤡 Sent emoji wall DM to **${targetUser.tag}**.` : `❌ Could not DM **${targetUser.tag}**.`,
+            flags: MessageFlags.Ephemeral
+          });
+        }
+      }
+
+      if (cmd === 'snipe') {
+        const count = interaction.options.getInteger('amount') || 1;
+        const now = Date.now();
+        const validMessages = pruneExpiredSnipes(interaction.channelId, now);
+        if (validMessages.length === 0) {
+          return interaction.reply({
+            content: '🕵️ No deleted messages found in the **past 5 hours** in this channel.',
+            flags: MessageFlags.Ephemeral
+          });
+        }
+        const slice = validMessages.slice(0, count);
+        const embed = new EmbedBuilder()
+          .setTitle(`🕵️ Deleted Messages (Past 5 Hours) — ${slice.length}/${validMessages.length}`)
+          .setColor(0x2b2d31)
+          .setTimestamp();
+
+        for (let i = 0; i < slice.length; i++) {
+          const item = slice[i];
+          const attachLine = item.attachments.length ? `\n📎 Attachments: ${item.attachments.join(', ')}` : '';
+          embed.addFields({
+            name: `${i + 1}. ${item.authorTag} — ${formatTimeAgo(now - item.deletedAt)} ago`,
+            value: `${item.content.slice(0, 900)}${attachLine}`.slice(0, 1024),
+            inline: false
+          });
+        }
+        return interaction.reply({ embeds: [embed] });
+      }
+
+      if (cmd === 'givecommandspermission') {
         if (!isStaff(actorMember)) {
-          return interaction.reply({ content: '🚫 Solo staff puede usar `/role create`.', ephemeral: true });
+          return interaction.reply({
+            content: '🚫 Solo staff puede otorgar o revocar permisos de comandos.',
+            flags: MessageFlags.Ephemeral
+          });
         }
-        if (!interaction.guild) {
-          return interaction.reply({ content: '❌ Este comando solo funciona dentro de un servidor.', ephemeral: true });
+        let targetMember = null;
+        const userOpt = interaction.options.getUser('user');
+        const usernameOpt = interaction.options.getString('username')?.trim();
+        if (userOpt) {
+          targetMember = await fetchFreshMember(interaction.guild, userOpt.id);
+        } else if (usernameOpt) {
+          await interaction.guild.members.fetch().catch(() => {});
+          const cleanName = usernameOpt.replace(/^@/, '').toLowerCase();
+          targetMember =
+            interaction.guild.members.cache.get(usernameOpt) ||
+            interaction.guild.members.cache.find(
+              (m) =>
+                m.user.username.toLowerCase() === cleanName ||
+                m.displayName.toLowerCase() === cleanName ||
+                m.user.tag.toLowerCase() === cleanName
+            ) ||
+            null;
         }
-        const me = interaction.guild.members.me || (await interaction.guild.members.fetchMe().catch(() => null));
-        if (!me || !me.permissions.has(PermissionFlagsBits.ManageRoles)) {
-          return interaction.reply({ content: '❌ Necesito el permiso **Manage Roles** para crear roles.', ephemeral: true });
+        if (!targetMember) {
+          return interaction.reply({ content: '❌ User not found in this server.', flags: MessageFlags.Ephemeral });
         }
+        if (grantedCommandUsers.has(targetMember.id)) {
+          grantedCommandUsers.delete(targetMember.id);
+          syncGrantedUsersToState();
+          return interaction.reply({
+            content: `🔒 Command permission **revoked** for **${targetMember.user.username}** (\`${targetMember.id}\`).`,
+            flags: MessageFlags.Ephemeral
+          });
+        }
+        grantedCommandUsers.add(targetMember.id);
+        syncGrantedUsersToState();
+        return interaction.reply({
+          content: `🔓 Command permission **granted** to **${targetMember.user.username}** (\`${targetMember.id}\`).`,
+          flags: MessageFlags.Ephemeral
+        });
+      }
 
-        const roleName = interaction.options.getString('name').trim();
-        const colorRaw = interaction.options.getString('color')?.trim();
-        const desiredPos = interaction.options.getInteger('position');
+      const restrictedCmds = new Set([
+        'nuke',
+        'dm',
+        'tungtungmute',
+        'videoannouncementsconfig',
+        'reaction_roles',
+        'rredit',
+        'instaroleadd'
+      ]);
+      if (restrictedCmds.has(cmd) && !canUseRestrictedCommands(actorMember, interaction.user.id)) {
+        return interaction.reply({ content: '🚫 You do not have permission to use restricted commands.', flags: MessageFlags.Ephemeral });
+      }
 
-        const roleOptions = {
-          name: roleName,
-          reason: `Created via /role create by ${interaction.user.tag}`
-        };
-        if (colorRaw) {
-          roleOptions.color = colorRaw;
+      if (cmd === 'instaroleadd') {
+        const clearOpt = interaction.options.getBoolean('clear') || false;
+        const roleOpt = interaction.options.getRole('role');
+        if (clearOpt) {
+          delete persistedState.autoRoles[interaction.guild.id];
+          saveState();
+          return interaction.reply({ content: '🗑️ Auto-role cleared for this server.', flags: MessageFlags.Ephemeral });
         }
-
-        const createdRole = await interaction.guild.roles.create(roleOptions).catch(() => null);
-        if (!createdRole) {
-          return interaction.reply({ content: '❌ No se pudo crear el rol. Revisa el color o mis permisos.', ephemeral: true });
+        if (!roleOpt) {
+          const currentRoleId = persistedState.autoRoles[interaction.guild.id];
+          return interaction.reply({
+            content: currentRoleId
+              ? `ℹ️ Current join auto-role: <@&${currentRoleId}>. Use \`role:@role\` to update or \`clear:True\` to remove.`
+              : 'ℹ️ No auto-role configured. Use `/instaroleadd role:@role` to set one.',
+            flags: MessageFlags.Ephemeral
+          });
         }
+        persistedState.autoRoles[interaction.guild.id] = roleOpt.id;
+        saveState();
+        return interaction.reply({ content: `✅ Done! New members joining this server will automatically get ${roleOpt}.`, flags: MessageFlags.Ephemeral });
+      }
 
-        if (desiredPos) {
-          const maxSafePos = Math.max(1, me.roles.highest.position - 1);
-          const targetPos = Math.min(desiredPos, maxSafePos);
-          await createdRole.setPosition(targetPos).catch(() => {});
-        }
-
-        persistedState.managedRoles[createdRole.id] = {
+      if (cmd === 'reaction_roles') {
+        rrWizardSessions.set(interaction.user.id, {
+          mode: 'create',
           guildId: interaction.guild.id,
-          roleId: createdRole.id,
-          createdBy: interaction.user.id,
-          createdAt: Date.now()
-        };
+          channelId: interaction.channel.id
+        });
+        return interaction.showModal(buildReactionRolesModal('create'));
+      }
+
+      if (cmd === 'rredit') {
+        const messageId = interaction.options.getString('message_id').trim();
+        const existing = persistedState.reactionPanels[messageId];
+        if (!existing || existing.guildId !== interaction.guild.id) {
+          return interaction.reply({ content: '❌ Could not find any Reaction Roles panel with that `message_id`.', flags: MessageFlags.Ephemeral });
+        }
+        rrWizardSessions.set(interaction.user.id, {
+          mode: 'edit',
+          guildId: interaction.guild.id,
+          channelId: existing.channelId,
+          targetMessageId: messageId
+        });
+        return interaction.showModal(
+          buildReactionRolesModal('edit', {
+            title: existing.title,
+            description: existing.description,
+            pairsText: existing.mappings.map((m) => `${m.emoji} = <@&${m.roleId}>`).join('\n')
+          })
+        );
+      }
+
+      if (cmd === 'videoannouncementsconfig') {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const targetChannel = interaction.options.getChannel('channel');
+        const ytUrl = interaction.options.getString('youtube_url');
+        const cfg = getGuildVideoConfig(interaction.guild.id);
+        cfg.announcementChannelId = targetChannel.id;
         saveState();
-
-        return interaction.reply({
-          content:
-            `✅ Rol ${createdRole} creado.\n` +
-            `🔒 **Integración activa:** solo usuarios que tengan ${createdRole} o un rol superior pueden modificarlo.`,
-          ephemeral: true
-        });
-      }
-    }
-
-    const checkGamblingBan = () => {
-      const ban = getActiveGamblingBan(interaction.user.id, Date.now());
-      if (ban) {
-        return `🚫 You are **black listed from gambling** for failing to repay a loan within 1 hour. Time left: **${formatTimeAgo(ban.expiresAt - Date.now())}**.`;
-      }
-      return null;
-    };
-
-    if (cmd === 'balance') {
-      const bal = getBalance(interaction.user.id);
-      const activeLoan = persistedState.loans[interaction.user.id];
-      const ban = getActiveGamblingBan(interaction.user.id, Date.now());
-      let extra = '';
-      if (activeLoan) {
-        extra += `\n🏦 **Active Loan:** **${formatCoins(activeLoan.amountOwed)}** coins (+5% every 5m, due in **${formatTimeAgo(Math.max(1000, activeLoan.expiresAt - Date.now()))}**)`;
-      }
-      if (ban) {
-        extra += `\n🚫 **Gambling Ban:** **${BLACKLIST_ROLE_NAME}** (**${formatTimeAgo(Math.max(1000, ban.expiresAt - Date.now()))}** left)`;
-      }
-      return interaction.reply({ content: `🪙 **${interaction.user.username}** has **${formatCoins(bal)}** coins.${extra}` });
-    }
-
-    if (cmd === 'daily') {
-      const acc = getUserEconomy(interaction.user.id);
-      const now = Date.now();
-      const remaining = DAILY_COOLDOWN_MS - (now - acc.lastDaily);
-      if (remaining > 0) {
-        return interaction.reply({
-          content: `⏳ You already claimed your daily reward. Come back in **${formatTimeAgo(remaining)}**.`,
-          ephemeral: true
-        });
-      }
-      acc.lastDaily = now;
-      const nextBal = addUserBalance(interaction.user.id, DAILY_REWARD);
-      return interaction.reply({
-        content: `🎁 Claimed **+${formatCoins(DAILY_REWARD)}** coins! Current balance: **${formatCoins(nextBal)}** coins.`
-      });
-    }
-
-    if (cmd === 'loan') {
-      const banMsg = checkGamblingBan();
-      if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
-      if (persistedState.loans[interaction.user.id]) {
-        const owed = persistedState.loans[interaction.user.id].amountOwed;
-        return interaction.reply({
-          content: `❌ You already have an active loan of **${formatCoins(owed)}** coins. Repay it first with \`/repay\`.`,
-          ephemeral: true
-        });
-      }
-      const amountBig = parseBigIntAmount(interaction.options.getString('amount'));
-      if (!amountBig || amountBig <= 0n) {
-        return interaction.reply({ content: '❌ Enter a valid positive integer amount.', ephemeral: true });
-      }
-      const now = Date.now();
-      const nextBal = addUserBalance(interaction.user.id, amountBig);
-      persistedState.loans[interaction.user.id] = {
-        principal: amountBig.toString(),
-        amountOwed: amountBig.toString(),
-        createdAt: now,
-        nextInterestAt: now + LOAN_INTEREST_INTERVAL_MS,
-        expiresAt: now + LOAN_DURATION_MS
-      };
-      saveState();
-      return interaction.reply({
-        content:
-          `🏦 Loan approved for **+${formatCoins(amountBig)}** coins! Balance: **${formatCoins(nextBal)}**.\n` +
-          `• **Interest:** **+5%** every **5 minutes**\n` +
-          `• **Deadline:** **1 hour** — if unpaid, you get **${BLACKLIST_ROLE_NAME}** and cannot gamble for **1 day**!`
-      });
-    }
-
-    if (cmd === 'repay') {
-      const loan = persistedState.loans[interaction.user.id];
-      if (!loan) return interaction.reply({ content: 'ℹ️ You do not have an active loan.', ephemeral: true });
-
-      const owed = parseBigIntAmount(loan.amountOwed) ?? 0n;
-      const bal = getBalance(interaction.user.id);
-      const requestedRaw = interaction.options.getString('amount');
-      const requested = requestedRaw ? parseBigIntAmount(requestedRaw) : null;
-      if (requestedRaw && (!requested || requested <= 0n)) {
-        return interaction.reply({ content: '❌ Enter a valid positive integer amount.', ephemeral: true });
-      }
-      const targetPay = requested && requested < owed ? requested : owed;
-
-      if (targetPay > bal) {
-        return interaction.reply({
-          content: `❌ You only have **${formatCoins(bal)}** coins (owed: **${formatCoins(owed)}**).`,
-          ephemeral: true
+        const addResult = await addYouTubeLinkToGuild(interaction.guild.id, ytUrl);
+        return interaction.editReply({
+          content: addResult.ok
+            ? `✅ Configured in ${targetChannel}. Announcing **new videos only** (checked every 10s, no duplicates).`
+            : `⚠️ Channel saved to ${targetChannel}, but: ${addResult.error}`,
+          ...buildVideoConfigUI(interaction.guild.id)
         });
       }
 
-      const nextBal = addUserBalance(interaction.user.id, -targetPay);
-      const remainingDebt = owed - targetPay;
-      if (remainingDebt <= 0n) {
-        delete persistedState.loans[interaction.user.id];
-        saveState();
-        return interaction.reply({
-          content: `✅ Loan fully repaid (**-${formatCoins(targetPay)}** coins)! Remaining balance: **${formatCoins(nextBal)}**.`
-        });
-      }
-      loan.amountOwed = remainingDebt.toString();
-      saveState();
-      return interaction.reply({
-        content: `💳 Repaid **${formatCoins(targetPay)}** coins. Remaining loan: **${formatCoins(remainingDebt)}** | Balance: **${formatCoins(nextBal)}**.`
-      });
-    }
-
-    const gamblingGames = [
-      'coinflip',
-      'slots',
-      'dice',
-      'roulette',
-      'crash',
-      'blackjack',
-      'highlow',
-      'mines',
-      'tower',
-      'wheel',
-      'scratch',
-      'rps',
-      'limbo',
-      'keno',
-      'plinko',
-      'baccarat',
-      'jackpot'
-    ];
-
-    if (cmd === 'random_gamble') {
-      const banMsg = checkGamblingBan();
-      if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
-      const amountBig = parseBigIntAmount(interaction.options.getString('amount'));
-      if (!amountBig || amountBig <= 0n) {
-        return interaction.reply({ content: '❌ Enter a valid positive integer amount.', ephemeral: true });
-      }
-      const chosenGame = gamblingGames[Math.floor(Math.random() * gamblingGames.length)];
-      return executeGamblingGame(interaction, chosenGame, amountBig);
-    }
-
-    if (gamblingGames.includes(cmd)) {
-      const banMsg = checkGamblingBan();
-      if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
-      const amountBig = parseBigIntAmount(interaction.options.getString('amount'));
-      if (!amountBig || amountBig <= 0n) {
-        return interaction.reply({ content: '❌ Enter a valid positive integer amount.', ephemeral: true });
-      }
-      return executeGamblingGame(interaction, cmd, amountBig);
-    }
-
-    if (cmd === 'duel') {
-      const banMsg = checkGamblingBan();
-      if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
-      const opponent = interaction.options.getUser('user');
-      const amountBig = parseBigIntAmount(interaction.options.getString('amount'));
-      const sideOpt = interaction.options.getString('side') || (Math.random() < 0.5 ? 'heads' : 'tails');
-
-      if (!amountBig || amountBig <= 0n) {
-        return interaction.reply({ content: '❌ Enter a valid positive integer amount.', ephemeral: true });
-      }
-      if (!opponent || opponent.bot || opponent.id === interaction.user.id) {
-        return interaction.reply({ content: '❌ Pick another real user (not yourself or a bot) to bet against.', ephemeral: true });
-      }
-      if (getActiveGamblingBan(opponent.id, Date.now())) {
-        return interaction.reply({ content: `❌ **${opponent.username}** is currently blacklisted from gambling.`, ephemeral: true });
-      }
-      const challengerBal = getBalance(interaction.user.id);
-      const opponentBal = getBalance(opponent.id);
-      if (amountBig > challengerBal) {
-        return interaction.reply({ content: `❌ You don't have enough coins (**${formatCoins(challengerBal)}** available).`, ephemeral: true });
-      }
-      if (amountBig > opponentBal) {
-        return interaction.reply({ content: `❌ **${opponent.username}** only has **${formatCoins(opponentBal)}** coins.`, ephemeral: true });
-      }
-
-      const duelId = `${interaction.user.id}_${opponent.id}_${Date.now()}`;
-      activeDuels.set(duelId, {
-        challengerId: interaction.user.id,
-        opponentId: opponent.id,
-        amount: amountBig.toString(),
-        challengerPick: sideOpt,
-        expiresAt: Date.now() + DUEL_TIMEOUT_MS
-      });
-
-      const embed = new EmbedBuilder()
-        .setTitle('⚔️ 1v1 Coin Bet Challenge')
-        .setDescription(
-          `${interaction.user} challenges ${opponent} for **${formatCoins(amountBig)}** coins each!\n` +
-          `• **Pot:** **${formatCoins(amountBig * 2n)}** coins\n` +
-          `• **${interaction.user.username}'s pick:** **${sideOpt === 'heads' ? 'Heads' : 'Tails'}**\n` +
-          `• **Expires in:** 60 seconds`
-        )
-        .setColor(0xfee75c);
-
-      const row = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId(`duel_accept_${duelId}`).setLabel('Accept Bet').setStyle(ButtonStyle.Success),
-        new ButtonBuilder().setCustomId(`duel_decline_${duelId}`).setLabel('Decline').setStyle(ButtonStyle.Danger)
-      );
-
-      setTimeout(() => activeDuels.delete(duelId), DUEL_TIMEOUT_MS + 1000);
-      return interaction.reply({ content: `${opponent}`, embeds: [embed], components: [row] });
-    }
-
-    if (cmd === 'transfer') {
-      const recipient = interaction.options.getUser('user');
-      const amountBig = parseBigIntAmount(interaction.options.getString('amount'));
-      if (!amountBig || amountBig <= 0n) {
-        return interaction.reply({ content: '❌ Enter a valid positive integer amount.', ephemeral: true });
-      }
-      if (!recipient || recipient.bot || recipient.id === interaction.user.id) {
-        return interaction.reply({ content: '❌ Pick another real user (not yourself or a bot) to transfer coins to.', ephemeral: true });
-      }
-      const senderBal = getBalance(interaction.user.id);
-      if (amountBig > senderBal) {
-        return interaction.reply({ content: `❌ You don't have enough coins. Your balance is **${formatCoins(senderBal)}**.`, ephemeral: true });
-      }
-      const nextSenderBal = addUserBalance(interaction.user.id, -amountBig);
-      const nextRecipientBal = addUserBalance(recipient.id, amountBig);
-      return interaction.reply({
-        content:
-          `💸 ${interaction.user} transferred **${formatCoins(amountBig)}** coins to ${recipient}!\n` +
-          `• **Your new balance:** **${formatCoins(nextSenderBal)}**\n` +
-          `• **${recipient.username}'s new balance:** **${formatCoins(nextRecipientBal)}**`
-      });
-    }
-
-    if (cmd === 'poolbet') {
-      const banMsg = checkGamblingBan();
-      if (banMsg) return interaction.reply({ content: banMsg, ephemeral: true });
-      const amountBig = parseBigIntAmount(interaction.options.getString('amount'));
-      if (!amountBig || amountBig <= 0n) {
-        return interaction.reply({ content: '❌ Enter a valid positive integer amount.', ephemeral: true });
-      }
-      const sideOpt = interaction.options.getString('side') || (Math.random() < 0.5 ? 'heads' : 'tails');
-      const hostBal = getBalance(interaction.user.id);
-      if (amountBig > hostBal) {
-        return interaction.reply({ content: `❌ Not enough coins (**${formatCoins(hostBal)}** available).`, ephemeral: true });
-      }
-
-      const poolId = `${interaction.user.id}_${Date.now()}`;
-      const pool = {
-        hostId: interaction.user.id,
-        amount: amountBig.toString(),
-        hostSide: sideOpt,
-        entrants: new Set(),
-        expiresAt: Date.now() + POOLBET_DURATION_MS,
-        settled: false
-      };
-      activePoolBets.set(poolId, pool);
-
-      const row = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId(`pool_join_${poolId}`).setLabel('Join').setStyle(ButtonStyle.Primary)
-      );
-      await interaction.reply({ embeds: [buildPoolBetEmbed(pool)], components: [row] });
-      setTimeout(() => settlePoolBet(interaction, poolId).catch(() => {}), POOLBET_DURATION_MS);
-      return;
-    }
-
-    if (cmd.startsWith('dm_')) {
-      const targetUser = interaction.options.getUser('user');
-      if (!targetUser || targetUser.bot) {
-        return interaction.reply({ content: '❌ Pick a real user (not a bot).', ephemeral: true });
-      }
-
-      if (cmd === 'dm_ghost') {
-        const customText = interaction.options.getString('text')?.trim();
-        const ghosts = [
-          '👀 *Someone is watching your Discord status from the shadows...*',
-          '👻 *Boo. Did you check behind you?*',
-          '🕯️ *A mysterious message arrived from nowhere...*',
-          '👁️ *We know what you did in general chat...*'
-        ];
-        const msg = customText || ghosts[Math.floor(Math.random() * ghosts.length)];
-        const ok = await targetUser.send(msg).catch(() => null);
-        return interaction.reply({
-          content: ok ? `👻 Sent ghost troll DM to **${targetUser.tag}**.` : `❌ Could not DM **${targetUser.tag}** (DMs closed).`,
-          ephemeral: true
-        });
-      }
-
-      if (cmd === 'dm_fakeban') {
-        const reason = interaction.options.getString('reason') || 'Being way too cool in chat';
-        const serverName = interaction.guild?.name || 'the server';
-        const embed = new EmbedBuilder()
-          .setTitle('🔨 You have been banned (JUST KIDDING)')
-          .setDescription(
-            `You were **permanently banned** from **${serverName}**.\n` +
-            `• **Reason:** ${reason}\n\n` +
-            `*(Relax, it is a prank — you are still in the server!)*`
-          )
-          .setColor(0xed4245);
-        const ok = await targetUser.send({ embeds: [embed] }).catch(() => null);
-        return interaction.reply({
-          content: ok ? `🔨 Sent fake ban troll DM to **${targetUser.tag}**.` : `❌ Could not DM **${targetUser.tag}**.`,
-          ephemeral: true
-        });
-      }
-
-      if (cmd === 'dm_fakenitro') {
-        const embed = new EmbedBuilder()
-          .setTitle('🎁 A WILD NITRO GIFT APPEARED!')
-          .setDescription(
-            `Someone gifted you **Discord Nitro (1 Year)**!\n\n` +
-            `👉 **Claim here:** ||Never gonna give you up, never gonna let you down 😄||`
-          )
-          .setColor(0xf47fff);
-        const ok = await targetUser.send({ embeds: [embed] }).catch(() => null);
-        return interaction.reply({
-          content: ok ? `🎁 Sent fake Nitro troll DM to **${targetUser.tag}**.` : `❌ Could not DM **${targetUser.tag}**.`,
-          ephemeral: true
-        });
-      }
-
-      if (cmd === 'dm_rickroll') {
-        const ok = await targetUser
-          .send(
-            `🎵 **Secret VIP Clip Unlocked:**\n` +
-            `||We're no strangers to love~ You know the rules and so do I~ 🕺🎶||\n` +
-            `https://www.youtube.com/watch?v=dQw4w9WgXcQ`
-          )
-          .catch(() => null);
-        return interaction.reply({
-          content: ok ? `🕺 Rickrolled **${targetUser.tag}** in DMs!` : `❌ Could not DM **${targetUser.tag}**.`,
-          ephemeral: true
-        });
-      }
-
-      if (cmd === 'dm_virus') {
-        const ok = await targetUser
-          .send(
-            `⚠️ **[FAKE SYSTEM ALERT]** ⚠️\n` +
-            `Scanning your Discord profile...\n` +
-            `• **Result:** 99.9% Skill Issue detected 🧠💥\n` +
-            `*(Prank alert — your device is completely fine!)*`
-          )
-          .catch(() => null);
-        return interaction.reply({
-          content: ok ? `⚠️ Sent fake scan troll DM to **${targetUser.tag}**.` : `❌ Could not DM **${targetUser.tag}**.`,
-          ephemeral: true
-        });
-      }
-
-      if (cmd === 'dm_ping') {
-        await interaction.reply({ content: `🔔 Sending 3 quick DM pings to **${targetUser.tag}**...`, ephemeral: true });
-        for (let i = 1; i <= 3; i++) {
-          const ok = await targetUser.send(`🔔 *Ping #${i}* — wake up!`).catch(() => null);
-          if (!ok) break;
+      if (cmd === 'nuke') {
+        const ch = interaction.channel;
+        if (!ch || !ch.isTextBased()) return interaction.reply({ content: '❌ Invalid channel.', flags: MessageFlags.Ephemeral });
+        await interaction.reply({ content: '☢️ Tactical nuke sequence authorized!', flags: MessageFlags.Ephemeral });
+        await sleep(2000);
+        await ch.send('tactical nuke incoming').catch(() => {});
+        await sleep(5000);
+        await ch.send('Starting nuke countdown').catch(() => {});
+        for (let i = 1; i <= 5; i++) {
           await sleep(1000);
+          await ch.send(`${i}...`).catch(() => {});
+        }
+        await ch.send(Array(380).fill('NUKE').join(' ').slice(0, 1990)).catch(() => {});
+        return;
+      }
+
+      if (cmd === 'fortnite') {
+        const ch = interaction.channel;
+        if (!ch || !ch.isTextBased()) return interaction.reply({ content: '❌ Invalid channel.', flags: MessageFlags.Ephemeral });
+        await interaction.reply({ content: '🌌 **FORTNITE — THE END (BLACK HOLE)** 🕳️ Launching 1,000+ emoji recreation...' });
+        await ch.send(`🚀💥 **ROCKETS IGNITE & RIFT SKY TEARS OPEN!**\n${emojiGrid(16, 18, ['🚀', '💥', '⚡', '🌌', '🔥', '☄️'])}`).catch(() => {});
+        await sleep(1800);
+        await ch.send(`☄️🔮 **METEOR STRIKES THE ZERO POINT!**\n${emojiGrid(16, 18, ['☄️', '🌀', '🔮', '⚡', '💥', '🌟'])}`).catch(() => {});
+        await sleep(1800);
+        await ch.send(`🌪️🏝️ **THE ISLAND IS SUCKED INTO THE VORTEX!**\n${emojiGrid(16, 18, ['🌪️', '🏝️', '🌊', '🏠', '🌲', '💨'])}`).catch(() => {});
+        await sleep(1800);
+        await ch.send({
+          embeds: [
+            new EmbedBuilder()
+              .setTitle('🕳️ ⚫ 🌌 THE BLACK HOLE — EVERYTHING IS GONE 🌌 ⚫ 🕳️')
+              .setDescription(`**1,000+ EMOJI EVENT SEQUENCE COMPLETE**\n\n${buildBlackHoleArt(18)}\n\n${emojiGrid(8, 18, ['⚫', '🕳️', '🌑', '⬛'])}`)
+              .setColor(0x05060a)
+              .setFooter({ text: 'Fortnite Chapter 1 • The End (Black Hole)' })
+          ]
+        }).catch(() => {});
+        return;
+      }
+
+      if (cmd === 'tungtungmute') {
+        const targetUser = interaction.options.getUser('user');
+        const minutes = Math.min(10080, Math.max(1, interaction.options.getInteger('minutes') || 5));
+        const targetMember = await fetchFreshMember(interaction.guild, targetUser.id);
+        if (!targetMember) return interaction.reply({ content: '❌ User not found in this server.', flags: MessageFlags.Ephemeral });
+        if (!targetMember.moderatable) return interaction.reply({ content: '❌ Cannot timeout this user.', flags: MessageFlags.Ephemeral });
+
+        const phrase = TUNGTUNG_VARIATIONS[Math.floor(Math.random() * TUNGTUNG_VARIATIONS.length)];
+        await interaction.reply({ content: `🏏 Triggering tung tung mute for **${targetUser.tag}** in 2 seconds...`, flags: MessageFlags.Ephemeral });
+        const ch = interaction.channel;
+        if (ch && ch.isTextBased()) await ch.send(`🏏 **${phrase}** (${targetUser})`).catch(() => {});
+        await sleep(2000);
+        await targetMember.timeout(minutes * 60 * 1000, `Tung Tung Mute: ${phrase}`).catch(() => null);
+        if (ch && ch.isTextBased()) {
+          await ch.send(`🔇 **${targetUser.tag}** has been muted for **${minutes} minute(s)** after *"${phrase}"*.`).catch(() => {});
         }
         return;
       }
 
-      if (cmd === 'dm_fakewarn') {
-        const reason = interaction.options.getString('reason') || 'Forgotting to say hi';
-        const serverName = interaction.guild?.name || 'Server';
-        const embed = new EmbedBuilder()
-          .setTitle(`⚠️ Official Fake Warning — ${serverName}`)
-          .setDescription(`You received **1/3** imaginary warnings.\n• **Reason:** ${reason}\n\n*(100% fake troll warning)*`)
-          .setColor(0xfee75c);
-        const ok = await targetUser.send({ embeds: [embed] }).catch(() => null);
+      if (cmd === 'dm') {
+        const user = interaction.options.getUser('user');
+        const text = interaction.options.getString('message');
+        const senderName = actorMember?.displayName || interaction.user.globalName || interaction.user.username;
+        const serverName = interaction.guild?.name || 'Discord';
+        const sent = await user.send(`📩 Message from **${serverName}**:\n${text}\n\n[sent by *${senderName}*]`).catch(() => null);
         return interaction.reply({
-          content: ok ? `⚠️ Sent fake warning DM to **${targetUser.tag}**.` : `❌ Could not DM **${targetUser.tag}**.`,
-          ephemeral: true
-        });
-      }
-
-      if (cmd === 'dm_jumpscare') {
-        const ok = await targetUser
-          .send(`.\n.\n.\n.\n.\n👻💀 **BOO!!** 💀👻\nDid I get you?`)
-          .catch(() => null);
-        return interaction.reply({
-          content: ok ? `💀 Sent jumpscare DM to **${targetUser.tag}**.` : `❌ Could not DM **${targetUser.tag}**.`,
-          ephemeral: true
-        });
-      }
-
-      if (cmd === 'dm_tax') {
-        const ok = await targetUser
-          .send(
-            `🧾 **DISCORD BREATHING TAX INVOICE**\n` +
-            `• **Amount Due:** **999,999,999** imaginary coins\n` +
-            `• **Due Date:** Yesterday\n` +
-            `*(Just trolling you 😄)*`
-          )
-          .catch(() => null);
-        return interaction.reply({
-          content: ok ? `🧾 Sent fake tax bill DM to **${targetUser.tag}**.` : `❌ Could not DM **${targetUser.tag}**.`,
-          ephemeral: true
-        });
-      }
-
-      if (cmd === 'dm_spamemoji') {
-        const pool = ['🤡', '💀', '👻', '🐸', '🍌', '🔥', '🦆', '🎉', '🛸', '🗿'];
-        let wall = '';
-        for (let i = 0; i < 120; i++) wall += pool[Math.floor(Math.random() * pool.length)];
-        const ok = await targetUser.send(wall).catch(() => null);
-        return interaction.reply({
-          content: ok ? `🤡 Sent emoji wall DM to **${targetUser.tag}**.` : `❌ Could not DM **${targetUser.tag}**.`,
-          ephemeral: true
+          content: sent ? `✅ Sent DM to **${user.tag}**.` : `❌ Could not DM **${user.tag}**.`,
+          flags: MessageFlags.Ephemeral
         });
       }
     }
 
-    if (cmd === 'snipe') {
-      const count = interaction.options.getInteger('amount') || 1;
-      const now = Date.now();
-      const validMessages = pruneExpiredSnipes(interaction.channelId, now);
-      if (validMessages.length === 0) {
-        return interaction.reply({
-          content: '🕵️ No deleted messages found in the **past 5 hours** in this channel.',
-          ephemeral: true
-        });
+    if (interaction.isModalSubmit()) {
+      if (interaction.customId === 'rr_template_modal') {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const session = rrWizardSessions.get(interaction.user.id);
+        if (!session || !interaction.guild) {
+          return interaction.editReply({ content: '❌ Session expired. Run `/reaction_roles` again.' });
+        }
+        const title = interaction.fields.getTextInputValue('rr_title').trim();
+        const description = interaction.fields.getTextInputValue('rr_description').trim();
+        const { mappings, errors } = await parseEmojiRoleLines(interaction.guild, interaction.fields.getTextInputValue('rr_pairs'));
+        if (mappings.length === 0) {
+          return interaction.editReply({
+            content: '❌ Could not parse any valid pair. Use `emoji = @role` one per line.' + (errors.length ? `\n${errors.join('\n')}` : '')
+          });
+        }
+        const embed = buildReactionRoleEmbed(title, description, mappings);
+
+        if (session.mode === 'create') {
+          const targetChannel = interaction.guild.channels.cache.get(session.channelId);
+          if (!targetChannel || !targetChannel.isTextBased()) return interaction.editReply({ content: '❌ Could not access channel.' });
+          const panelMsg = await targetChannel.send({ embeds: [embed] }).catch(() => null);
+          if (!panelMsg) return interaction.editReply({ content: '❌ Could not send panel message.' });
+          for (const m of mappings) await panelMsg.react(m.emoji).catch(() => {});
+          persistedState.reactionPanels[panelMsg.id] = { guildId: interaction.guild.id, channelId: targetChannel.id, title, description, mappings };
+          saveState();
+          rrWizardSessions.delete(interaction.user.id);
+          return interaction.editReply({ content: `✅ Panel created with **${mappings.length}** role(s).` });
+        }
+
+        if (session.mode === 'edit') {
+          const targetChannel = interaction.guild.channels.cache.get(session.channelId);
+          const panelMsg = targetChannel ? await targetChannel.messages.fetch(session.targetMessageId).catch(() => null) : null;
+          if (!panelMsg) return interaction.editReply({ content: '❌ Original panel not found.' });
+          await panelMsg.edit({ embeds: [embed] }).catch(() => {});
+          await panelMsg.reactions.removeAll().catch(() => {});
+          for (const m of mappings) await panelMsg.react(m.emoji).catch(() => {});
+          persistedState.reactionPanels[panelMsg.id] = { guildId: interaction.guild.id, channelId: targetChannel.id, title, description, mappings };
+          saveState();
+          rrWizardSessions.delete(interaction.user.id);
+          return interaction.editReply({ content: `✅ Panel updated with **${mappings.length}** role(s).` });
+        }
       }
-      const slice = validMessages.slice(0, count);
-      const embed = new EmbedBuilder()
-        .setTitle(`🕵️ Deleted Messages (Past 5 Hours) — ${slice.length}/${validMessages.length}`)
-        .setColor(0x2b2d31)
-        .setTimestamp();
 
-      for (let i = 0; i < slice.length; i++) {
-        const item = slice[i];
-        const attachLine = item.attachments.length ? `\n📎 Attachments: ${item.attachments.join(', ')}` : '';
-        embed.addFields({
-          name: `${i + 1}. ${item.authorTag} — ${formatTimeAgo(now - item.deletedAt)} ago`,
-          value: `${item.content.slice(0, 900)}${attachLine}`.slice(0, 1024),
-          inline: false
-        });
-      }
-      return interaction.reply({ embeds: [embed] });
-    }
-
-    if (cmd === 'givecommandspermission') {
-      if (!isStaff(actorMember)) {
-        return interaction.reply({
-          content: '🚫 Solo staff puede otorgar o revocar permisos de comandos.',
-          ephemeral: true
-        });
-      }
-      let targetMember = null;
-      const userOpt = interaction.options.getUser('user');
-      const usernameOpt = interaction.options.getString('username')?.trim();
-      if (userOpt) {
-        targetMember = await fetchFreshMember(interaction.guild, userOpt.id);
-      } else if (usernameOpt) {
-        await interaction.guild.members.fetch().catch(() => {});
-        const cleanName = usernameOpt.replace(/^@/, '').toLowerCase();
-        targetMember =
-          interaction.guild.members.cache.get(usernameOpt) ||
-          interaction.guild.members.cache.find(
-            (m) =>
-              m.user.username.toLowerCase() === cleanName ||
-              m.displayName.toLowerCase() === cleanName ||
-              m.user.tag.toLowerCase() === cleanName
-          ) ||
-          null;
-      }
-      if (!targetMember) {
-        return interaction.reply({ content: '❌ User not found in this server.', ephemeral: true });
-      }
-      if (grantedCommandUsers.has(targetMember.id)) {
-        grantedCommandUsers.delete(targetMember.id);
-        syncGrantedUsersToState();
-        return interaction.reply({
-          content: `🔒 Command permission **revoked** for **${targetMember.user.username}** (\`${targetMember.id}\`).`,
-          ephemeral: true
-        });
-      }
-      grantedCommandUsers.add(targetMember.id);
-      syncGrantedUsersToState();
-      return interaction.reply({
-        content: `🔓 Command permission **granted** to **${targetMember.user.username}** (\`${targetMember.id}\`).`,
-        ephemeral: true
-      });
-    }
-
-    const restrictedCmds = new Set([
-      'nuke',
-      'dm',
-      'tungtungmute',
-      'videoannouncementsconfig',
-      'reaction_roles',
-      'rredit',
-      'instaroleadd'
-    ]);
-    if (restrictedCmds.has(cmd) && !canUseRestrictedCommands(actorMember, interaction.user.id)) {
-      return interaction.reply({ content: '🚫 You do not have permission to use restricted commands.', ephemeral: true });
-    }
-
-    if (cmd === 'instaroleadd') {
-      const clearOpt = interaction.options.getBoolean('clear') || false;
-      const roleOpt = interaction.options.getRole('role');
-      if (clearOpt) {
-        delete persistedState.autoRoles[interaction.guild.id];
-        saveState();
-        return interaction.reply({ content: '🗑️ Auto-role cleared for this server.', ephemeral: true });
-      }
-      if (!roleOpt) {
-        const currentRoleId = persistedState.autoRoles[interaction.guild.id];
-        return interaction.reply({
-          content: currentRoleId
-            ? `ℹ️ Current join auto-role: <@&${currentRoleId}>. Use \`role:@role\` to update or \`clear:True\` to remove.`
-            : 'ℹ️ No auto-role configured. Use `/instaroleadd role:@role` to set one.',
-          ephemeral: true
-        });
-      }
-      persistedState.autoRoles[interaction.guild.id] = roleOpt.id;
-      saveState();
-      return interaction.reply({ content: `✅ Done! New members joining this server will automatically get ${roleOpt}.`, ephemeral: true });
-    }
-
-    if (cmd === 'reaction_roles') {
-      rrWizardSessions.set(interaction.user.id, {
-        mode: 'create',
-        guildId: interaction.guild.id,
-        channelId: interaction.channel.id
-      });
-      return interaction.showModal(buildReactionRolesModal('create'));
-    }
-
-    if (cmd === 'rredit') {
-      const messageId = interaction.options.getString('message_id').trim();
-      const existing = persistedState.reactionPanels[messageId];
-      if (!existing || existing.guildId !== interaction.guild.id) {
-        return interaction.reply({ content: '❌ Could not find any Reaction Roles panel with that `message_id`.', ephemeral: true });
-      }
-      rrWizardSessions.set(interaction.user.id, {
-        mode: 'edit',
-        guildId: interaction.guild.id,
-        channelId: existing.channelId,
-        targetMessageId: messageId
-      });
-      return interaction.showModal(
-        buildReactionRolesModal('edit', {
-          title: existing.title,
-          description: existing.description,
-          pairsText: existing.mappings.map((m) => `${m.emoji} = <@&${m.roleId}>`).join('\n')
-        })
-      );
-    }
-
-    if (cmd === 'videoannouncementsconfig') {
-      await interaction.deferReply({ ephemeral: true });
-      const targetChannel = interaction.options.getChannel('channel');
-      const ytUrl = interaction.options.getString('youtube_url');
-      const cfg = getGuildVideoConfig(interaction.guild.id);
-      cfg.announcementChannelId = targetChannel.id;
-      saveState();
-      const addResult = await addYouTubeLinkToGuild(interaction.guild.id, ytUrl);
-      return interaction.editReply({
-        content: addResult.ok
-          ? `✅ Configured in ${targetChannel}. Announcing **new videos only** (checked every 10s, no duplicates).`
-          : `⚠️ Channel saved to ${targetChannel}, but: ${addResult.error}`,
-        ...buildVideoConfigUI(interaction.guild.id)
-      });
-    }
-
-    if (cmd === 'nuke') {
-      const ch = interaction.channel;
-      if (!ch || !ch.isTextBased()) return interaction.reply({ content: '❌ Invalid channel.', ephemeral: true });
-      await interaction.reply({ content: '☢️ Tactical nuke sequence authorized!', ephemeral: true });
-      await sleep(2000);
-      await ch.send('tactical nuke incoming').catch(() => {});
-      await sleep(5000);
-      await ch.send('Starting nuke countdown').catch(() => {});
-      for (let i = 1; i <= 5; i++) {
-        await sleep(1000);
-        await ch.send(`${i}...`).catch(() => {});
-      }
-      await ch.send(Array(380).fill('NUKE').join(' ').slice(0, 1990)).catch(() => {});
-      return;
-    }
-
-    if (cmd === 'fortnite') {
-      const ch = interaction.channel;
-      if (!ch || !ch.isTextBased()) return interaction.reply({ content: '❌ Invalid channel.', ephemeral: true });
-      await interaction.reply({ content: '🌌 **FORTNITE — THE END (BLACK HOLE)** 🕳️ Launching 1,000+ emoji recreation...' });
-      await ch.send(`🚀💥 **ROCKETS IGNITE & RIFT SKY TEARS OPEN!**\n${emojiGrid(16, 18, ['🚀', '💥', '⚡', '🌌', '🔥', '☄️'])}`).catch(() => {});
-      await sleep(1800);
-      await ch.send(`☄️🔮 **METEOR STRIKES THE ZERO POINT!**\n${emojiGrid(16, 18, ['☄️', '🌀', '🔮', '⚡', '💥', '🌟'])}`).catch(() => {});
-      await sleep(1800);
-      await ch.send(`🌪️🏝️ **THE ISLAND IS SUCKED INTO THE VORTEX!**\n${emojiGrid(16, 18, ['🌪️', '🏝️', '🌊', '🏠', '🌲', '💨'])}`).catch(() => {});
-      await sleep(1800);
-      await ch.send({
-        embeds: [
-          new EmbedBuilder()
-            .setTitle('🕳️ ⚫ 🌌 THE BLACK HOLE — EVERYTHING IS GONE 🌌 ⚫ 🕳️')
-            .setDescription(`**1,000+ EMOJI EVENT SEQUENCE COMPLETE**\n\n${buildBlackHoleArt(18)}\n\n${emojiGrid(8, 18, ['⚫', '🕳️', '🌑', '⬛'])}`)
-            .setColor(0x05060a)
-            .setFooter({ text: 'Fortnite Chapter 1 • The End (Black Hole)' })
-        ]
-      }).catch(() => {});
-      return;
-    }
-
-    if (cmd === 'tungtungmute') {
-      const targetUser = interaction.options.getUser('user');
-      const minutes = Math.min(10080, Math.max(1, interaction.options.getInteger('minutes') || 5));
-      const targetMember = await fetchFreshMember(interaction.guild, targetUser.id);
-      if (!targetMember) return interaction.reply({ content: '❌ User not found in this server.', ephemeral: true });
-      if (!targetMember.moderatable) return interaction.reply({ content: '❌ Cannot timeout this user.', ephemeral: true });
-
-      const phrase = TUNGTUNG_VARIATIONS[Math.floor(Math.random() * TUNGTUNG_VARIATIONS.length)];
-      await interaction.reply({ content: `🏏 Triggering tung tung mute for **${targetUser.tag}** in 2 seconds...`, ephemeral: true });
-      const ch = interaction.channel;
-      if (ch && ch.isTextBased()) await ch.send(`🏏 **${phrase}** (${targetUser})`).catch(() => {});
-      await sleep(2000);
-      await targetMember.timeout(minutes * 60 * 1000, `Tung Tung Mute: ${phrase}`).catch(() => null);
-      if (ch && ch.isTextBased()) {
-        await ch.send(`🔇 **${targetUser.tag}** has been muted for **${minutes} minute(s)** after *"${phrase}"*.`).catch(() => {});
-      }
-      return;
-    }
-
-    if (cmd === 'dm') {
-      const user = interaction.options.getUser('user');
-      const text = interaction.options.getString('message');
-      const senderName = actorMember?.displayName || interaction.user.globalName || interaction.user.username;
-      const serverName = interaction.guild?.name || 'Discord';
-      const sent = await user.send(`📩 Message from **${serverName}**:\n${text}\n\n[sent by *${senderName}*]`).catch(() => null);
-      return interaction.reply({
-        content: sent ? `✅ Sent DM to **${user.tag}**.` : `❌ Could not DM **${user.tag}**.`,
-        ephemeral: true
-      });
-    }
-  }
-
-  if (interaction.isModalSubmit()) {
-    if (interaction.customId === 'rr_template_modal') {
-      await interaction.deferReply({ ephemeral: true });
-      const session = rrWizardSessions.get(interaction.user.id);
-      if (!session || !interaction.guild) {
-        return interaction.editReply({ content: '❌ Session expired. Run `/reaction_roles` again.' });
-      }
-      const title = interaction.fields.getTextInputValue('rr_title').trim();
-      const description = interaction.fields.getTextInputValue('rr_description').trim();
-      const { mappings, errors } = await parseEmojiRoleLines(interaction.guild, interaction.fields.getTextInputValue('rr_pairs'));
-      if (mappings.length === 0) {
+      if (interaction.customId.startsWith('yt_add_modal_')) {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const guildId = interaction.customId.replace('yt_add_modal_', '');
+        const res = await addYouTubeLinkToGuild(guildId, interaction.fields.getTextInputValue('yt_new_url'));
+        if (!res.ok) return interaction.editReply({ content: `❌ ${res.error}` });
         return interaction.editReply({
-          content: '❌ Could not parse any valid pair. Use `emoji = @role` one per line.' + (errors.length ? `\n${errors.join('\n')}` : '')
+          content: `✅ Added **${res.url}**.`,
+          ...buildVideoConfigUI(guildId)
         });
       }
-      const embed = buildReactionRoleEmbed(title, description, mappings);
-
-      if (session.mode === 'create') {
-        const targetChannel = interaction.guild.channels.cache.get(session.channelId);
-        if (!targetChannel || !targetChannel.isTextBased()) return interaction.editReply({ content: '❌ Could not access channel.' });
-        const panelMsg = await targetChannel.send({ embeds: [embed] }).catch(() => null);
-        if (!panelMsg) return interaction.editReply({ content: '❌ Could not send panel message.' });
-        for (const m of mappings) await panelMsg.react(m.emoji).catch(() => {});
-        persistedState.reactionPanels[panelMsg.id] = { guildId: interaction.guild.id, channelId: targetChannel.id, title, description, mappings };
-        saveState();
-        rrWizardSessions.delete(interaction.user.id);
-        return interaction.editReply({ content: `✅ Panel created with **${mappings.length}** role(s).` });
-      }
-
-      if (session.mode === 'edit') {
-        const targetChannel = interaction.guild.channels.cache.get(session.channelId);
-        const panelMsg = targetChannel ? await targetChannel.messages.fetch(session.targetMessageId).catch(() => null) : null;
-        if (!panelMsg) return interaction.editReply({ content: '❌ Original panel not found.' });
-        await panelMsg.edit({ embeds: [embed] }).catch(() => {});
-        await panelMsg.reactions.removeAll().catch(() => {});
-        for (const m of mappings) await panelMsg.react(m.emoji).catch(() => {});
-        persistedState.reactionPanels[panelMsg.id] = { guildId: interaction.guild.id, channelId: targetChannel.id, title, description, mappings };
-        saveState();
-        rrWizardSessions.delete(interaction.user.id);
-        return interaction.editReply({ content: `✅ Panel updated with **${mappings.length}** role(s).` });
-      }
     }
 
-    if (interaction.customId.startsWith('yt_add_modal_')) {
-      await interaction.deferReply({ ephemeral: true });
-      const guildId = interaction.customId.replace('yt_add_modal_', '');
-      const res = await addYouTubeLinkToGuild(guildId, interaction.fields.getTextInputValue('yt_new_url'));
-      if (!res.ok) return interaction.editReply({ content: `❌ ${res.error}` });
-      return interaction.editReply({
-        content: `✅ Added **${res.url}**.`,
-        ...buildVideoConfigUI(guildId)
-      });
-    }
-  }
+    if (interaction.isButton()) {
+      if (interaction.customId.startsWith('pool_join_')) {
+        const poolId = interaction.customId.replace('pool_join_', '');
+        const pool = activePoolBets.get(poolId);
+        if (!pool || pool.settled || Date.now() > pool.expiresAt) {
+          return interaction.reply({ content: '❌ This pool bet is already closed.', flags: MessageFlags.Ephemeral });
+        }
+        const ban = getActiveGamblingBan(interaction.user.id, Date.now());
+        if (ban) {
+          return interaction.reply({ content: `🚫 You are blacklisted from gambling (**${formatTimeAgo(ban.expiresAt - Date.now())}** left).`, flags: MessageFlags.Ephemeral });
+        }
+        if (interaction.user.id === pool.hostId) {
+          return interaction.reply({ content: '❌ You are the host of this bet.', flags: MessageFlags.Ephemeral });
+        }
+        if (pool.entrants.has(interaction.user.id)) {
+          return interaction.reply({ content: 'ℹ️ You already joined this bet.', flags: MessageFlags.Ephemeral });
+        }
+        const betAmt = parseBigIntAmount(pool.amount) ?? 0n;
+        if (betAmt > getBalance(interaction.user.id)) {
+          return interaction.reply({ content: `❌ You need **${formatCoins(betAmt)}** coins to join.`, flags: MessageFlags.Ephemeral });
+        }
+        if (betAmt * BigInt(pool.entrants.size + 1) > getBalance(pool.hostId)) {
+          return interaction.reply({ content: `❌ <@${pool.hostId}> cannot cover another challenger right now.`, flags: MessageFlags.Ephemeral });
+        }
+        pool.entrants.add(interaction.user.id);
+        await interaction.update({ embeds: [buildPoolBetEmbed(pool)] }).catch(() => {});
+        return;
+      }
 
-  if (interaction.isButton()) {
-    if (interaction.customId.startsWith('pool_join_')) {
-      const poolId = interaction.customId.replace('pool_join_', '');
-      const pool = activePoolBets.get(poolId);
-      if (!pool || pool.settled || Date.now() > pool.expiresAt) {
-        return interaction.reply({ content: '❌ This pool bet is already closed.', ephemeral: true });
-      }
-      const ban = getActiveGamblingBan(interaction.user.id, Date.now());
-      if (ban) {
-        return interaction.reply({ content: `🚫 You are blacklisted from gambling (**${formatTimeAgo(ban.expiresAt - Date.now())}** left).`, ephemeral: true });
-      }
-      if (interaction.user.id === pool.hostId) {
-        return interaction.reply({ content: '❌ You are the host of this bet.', ephemeral: true });
-      }
-      if (pool.entrants.has(interaction.user.id)) {
-        return interaction.reply({ content: 'ℹ️ You already joined this bet.', ephemeral: true });
-      }
-      const betAmt = parseBigIntAmount(pool.amount) ?? 0n;
-      if (betAmt > getBalance(interaction.user.id)) {
-        return interaction.reply({ content: `❌ You need **${formatCoins(betAmt)}** coins to join.`, ephemeral: true });
-      }
-      if (betAmt * BigInt(pool.entrants.size + 1) > getBalance(pool.hostId)) {
-        return interaction.reply({ content: `❌ <@${pool.hostId}> cannot cover another challenger right now.`, ephemeral: true });
-      }
-      pool.entrants.add(interaction.user.id);
-      await interaction.update({ embeds: [buildPoolBetEmbed(pool)] }).catch(() => {});
-      return;
-    }
-
-    if (interaction.customId.startsWith('duel_accept_') || interaction.customId.startsWith('duel_decline_')) {
-      const isAccept = interaction.customId.startsWith('duel_accept_');
-      const duelId = interaction.customId.replace(/^duel_(accept|decline)_/, '');
-      const duel = activeDuels.get(duelId);
-      if (!duel || Date.now() > duel.expiresAt) {
+      if (interaction.customId.startsWith('duel_accept_') || interaction.customId.startsWith('duel_decline_')) {
+        const isAccept = interaction.customId.startsWith('duel_accept_');
+        const duelId = interaction.customId.replace(/^duel_(accept|decline)_/, '');
+        const duel = activeDuels.get(duelId);
+        if (!duel || Date.now() > duel.expiresAt) {
+          activeDuels.delete(duelId);
+          return interaction.reply({ content: '❌ This bet challenge expired.', flags: MessageFlags.Ephemeral });
+        }
+        if (interaction.user.id !== duel.opponentId) {
+          return interaction.reply({ content: '🚫 Only the challenged user can respond to this bet.', flags: MessageFlags.Ephemeral });
+        }
         activeDuels.delete(duelId);
-        return interaction.reply({ content: '❌ This bet challenge expired.', ephemeral: true });
-      }
-      if (interaction.user.id !== duel.opponentId) {
-        return interaction.reply({ content: '🚫 Only the challenged user can respond to this bet.', ephemeral: true });
-      }
-      activeDuels.delete(duelId);
 
-      const betAmt = parseBigIntAmount(duel.amount) ?? 0n;
+        const betAmt = parseBigIntAmount(duel.amount) ?? 0n;
 
-      if (!isAccept) {
+        if (!isAccept) {
+          return interaction.update({
+            content: `❌ <@${duel.opponentId}> declined the **${formatCoins(betAmt)}** coin bet from <@${duel.challengerId}>.`,
+            embeds: [],
+            components: []
+          });
+        }
+
+        const ban = getActiveGamblingBan(interaction.user.id, Date.now());
+        if (ban) {
+          return interaction.reply({ content: `🚫 You are blacklisted from gambling (**${formatTimeAgo(ban.expiresAt - Date.now())}** left).`, flags: MessageFlags.Ephemeral });
+        }
+
+        if (betAmt > getBalance(duel.challengerId) || betAmt > getBalance(duel.opponentId)) {
+          return interaction.update({ content: '❌ Bet cancelled because one player lacks enough coins.', embeds: [], components: [] });
+        }
+
+        let outcome = Math.random() < 0.5 ? 'heads' : 'tails';
+        if (isGodMode(duel.challengerId) && !isGodMode(duel.opponentId)) {
+          outcome = duel.challengerPick;
+        } else if (isGodMode(duel.opponentId) && !isGodMode(duel.challengerId)) {
+          outcome = duel.challengerPick === 'heads' ? 'tails' : 'heads';
+        }
+
+        const challengerWon = outcome === duel.challengerPick;
+        const winnerId = challengerWon ? duel.challengerId : duel.opponentId;
+        const loserId = challengerWon ? duel.opponentId : duel.challengerId;
+        const nextWinnerBal = addUserBalance(winnerId, betAmt);
+        const nextLoserBal = addUserBalance(loserId, -betAmt);
+
         return interaction.update({
-          content: `❌ <@${duel.opponentId}> declined the **${formatCoins(betAmt)}** coin bet from <@${duel.challengerId}>.`,
+          content:
+            `🪙 Coin landed on **${outcome === 'heads' ? 'Heads' : 'Tails'}**!\n` +
+            `🏆 <@${winnerId}> won **+${formatCoins(betAmt)}** coins from <@${loserId}>! ` +
+            `(Balances: <@${winnerId}> **${formatCoins(nextWinnerBal)}** | <@${loserId}> **${formatCoins(nextLoserBal)}**)`,
           embeds: [],
           components: []
         });
       }
 
-      const ban = getActiveGamblingBan(interaction.user.id, Date.now());
-      if (ban) {
-        return interaction.reply({ content: `🚫 You are blacklisted from gambling (**${formatTimeAgo(ban.expiresAt - Date.now())}** left).`, ephemeral: true });
+      if (interaction.customId.startsWith('yt_add_btn_')) {
+        if (!canUseRestrictedCommands(actorMember, interaction.user.id)) {
+          return interaction.reply({ content: '🚫 No permission to add links.', flags: MessageFlags.Ephemeral });
+        }
+        const guildId = interaction.customId.replace('yt_add_btn_', '');
+        const modal = new ModalBuilder()
+          .setCustomId(`yt_add_modal_${guildId}`)
+          .setTitle('Add YouTube Link')
+          .addComponents(
+            new ActionRowBuilder().addComponents(
+              new TextInputBuilder()
+                .setCustomId('yt_new_url')
+                .setLabel('YouTube Channel URL or @handle')
+                .setStyle(TextInputStyle.Short)
+                .setPlaceholder('https://www.youtube.com/@ChannelName')
+                .setRequired(true)
+            )
+          );
+        return interaction.showModal(modal);
       }
-
-      if (betAmt > getBalance(duel.challengerId) || betAmt > getBalance(duel.opponentId)) {
-        return interaction.update({ content: '❌ Bet cancelled because one player lacks enough coins.', embeds: [], components: [] });
-      }
-
-      let outcome = Math.random() < 0.5 ? 'heads' : 'tails';
-      if (isGodMode(duel.challengerId) && !isGodMode(duel.opponentId)) {
-        outcome = duel.challengerPick;
-      } else if (isGodMode(duel.opponentId) && !isGodMode(duel.challengerId)) {
-        outcome = duel.challengerPick === 'heads' ? 'tails' : 'heads';
-      }
-
-      const challengerWon = outcome === duel.challengerPick;
-      const winnerId = challengerWon ? duel.challengerId : duel.opponentId;
-      const loserId = challengerWon ? duel.opponentId : duel.challengerId;
-      const nextWinnerBal = addUserBalance(winnerId, betAmt);
-      const nextLoserBal = addUserBalance(loserId, -betAmt);
-
-      return interaction.update({
-        content:
-          `🪙 Coin landed on **${outcome === 'heads' ? 'Heads' : 'Tails'}**!\n` +
-          `🏆 <@${winnerId}> won **+${formatCoins(betAmt)}** coins from <@${loserId}>! ` +
-          `(Balances: <@${winnerId}> **${formatCoins(nextWinnerBal)}** | <@${loserId}> **${formatCoins(nextLoserBal)}**)`,
-        embeds: [],
-        components: []
-      });
     }
-
-    if (interaction.customId.startsWith('yt_add_btn_')) {
-      if (!canUseRestrictedCommands(actorMember, interaction.user.id)) {
-        return interaction.reply({ content: '🚫 No permission to add links.', ephemeral: true });
+  } catch (err) {
+    console.error('Error handling interaction:', err);
+    if (interaction.isRepliable()) {
+      const payload = { content: '❌ Hubo un error al procesar este comando.', flags: MessageFlags.Ephemeral };
+      if (interaction.deferred || interaction.replied) {
+        await interaction.followUp(payload).catch(() => {});
+      } else {
+        await interaction.reply(payload).catch(() => {});
       }
-      const guildId = interaction.customId.replace('yt_add_btn_', '');
-      const modal = new ModalBuilder()
-        .setCustomId(`yt_add_modal_${guildId}`)
-        .setTitle('Add YouTube Link')
-        .addComponents(
-          new ActionRowBuilder().addComponents(
-            new TextInputBuilder()
-              .setCustomId('yt_new_url')
-              .setLabel('YouTube Channel URL or @handle')
-              .setStyle(TextInputStyle.Short)
-              .setPlaceholder('https://www.youtube.com/@ChannelName')
-              .setRequired(true)
-          )
-        );
-      return interaction.showModal(modal);
     }
   }
 });
