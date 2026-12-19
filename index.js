@@ -6,6 +6,13 @@ const {
     Routes,
     PermissionsBitField,
     EmbedBuilder,
+    ActionRowBuilder,
+    ButtonBuilder,
+    ButtonStyle,
+    StringSelectMenuBuilder,
+    ModalBuilder,
+    TextInputBuilder,
+    TextInputStyle,
     MessageFlags
 } = require('discord.js');
 const fs = require('fs');
@@ -27,7 +34,8 @@ let db = {
     linkPerms: [],
     commandPerms: {},
     banAnnouncement: {},
-    bannedUsers: [] // [{ id, username, reason }]
+    bannedUsers: [],
+    reactionRoles: {} // { messageId: { guildId, channelId, title, description, roleId, label, emoji } }
 };
 
 if (fs.existsSync(DB_FILE)) {
@@ -35,6 +43,8 @@ if (fs.existsSync(DB_FILE)) {
         const parsed = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
         db = { ...db, ...parsed };
         if (!Array.isArray(db.bannedUsers)) db.bannedUsers = [];
+        if (!db.banAnnouncement || typeof db.banAnnouncement !== 'object') db.banAnnouncement = {};
+        if (!db.reactionRoles || typeof db.reactionRoles !== 'object') db.reactionRoles = {};
     } catch (err) {
         console.error('Failed to read database.json, using a fresh database:', err.message);
     }
@@ -64,9 +74,9 @@ function hasCmdPerm(userId, cmdName, member) {
 }
 
 function isBannedUser(user) {
-    const uname = user.username.toLowerCase();
+    const uname = (user.username || '').toLowerCase();
     return db.bannedUsers.find(
-        b => b.id === user.id || b.username.toLowerCase() === uname
+        b => b.id === user.id || (uname && b.username.toLowerCase() === uname)
     );
 }
 
@@ -79,6 +89,26 @@ function addBannedUser(user, reason) {
         });
         saveDB();
     }
+}
+
+function buildReactionRoleEmbed(panel) {
+    return new EmbedBuilder()
+        .setTitle(panel.title)
+        .setDescription(`${panel.description}\n\nClick the button below to toggle <@&${panel.roleId}>.`)
+        .setColor(0x5865F2);
+}
+
+function buildReactionRoleRow(messageId, panel) {
+    const btn = new ButtonBuilder()
+        .setCustomId(`rr_toggle:${messageId}`)
+        .setLabel(panel.label || 'Toggle Role')
+        .setStyle(ButtonStyle.Primary);
+
+    if (panel.emoji) {
+        btn.setEmoji(panel.emoji);
+    }
+
+    return new ActionRowBuilder().addComponents(btn);
 }
 
 const commands = [
@@ -117,6 +147,44 @@ const commands = [
             o.setName('channel')
                 .setDescription('Channel where ban announcements will be sent')
                 .setRequired(true)
+        ),
+    new SlashCommandBuilder()
+        .setName('reaction-roles')
+        .setDescription('Create a reaction role panel with a button')
+        .addChannelOption(o =>
+            o.setName('channel')
+                .setDescription('Channel where the panel will be posted')
+                .setRequired(true)
+        )
+        .addRoleOption(o =>
+            o.setName('role')
+                .setDescription('Role to toggle')
+                .setRequired(true)
+        )
+        .addStringOption(o =>
+            o.setName('title')
+                .setDescription('Panel title')
+                .setRequired(true)
+        )
+        .addStringOption(o =>
+            o.setName('button')
+                .setDescription('Button label')
+                .setRequired(true)
+        )
+        .addStringOption(o =>
+            o.setName('description')
+                .setDescription('Panel description')
+        )
+        .addStringOption(o =>
+            o.setName('emoji')
+                .setDescription('Optional button emoji (e.g. 🦍)')
+        ),
+    new SlashCommandBuilder()
+        .setName('rredit')
+        .setDescription('Edit an existing reaction role panel without using a message ID')
+        .addRoleOption(o =>
+            o.setName('role')
+                .setDescription('Optional new role for the selected panel')
         ),
     new SlashCommandBuilder()
         .setName('coinflip')
@@ -173,9 +241,12 @@ const client = new Client({
         GatewayIntentBits.Guilds,
         GatewayIntentBits.GuildMembers,
         GatewayIntentBits.GuildMessages,
+        GatewayIntentBits.GuildModeration,
         GatewayIntentBits.MessageContent
     ]
 });
+
+const pendingRoleEdits = new Map(); // interactionUserId -> roleId | null
 
 client.once('clientReady', async () => {
     console.log(`Logged in as ${client.user.tag}`);
@@ -194,8 +265,7 @@ client.once('clientReady', async () => {
 });
 
 async function sendBanAnnouncement(guild, username, reason) {
-    if (!db.banAnnouncement) db.banAnnouncement = {};
-    const channelId = db.banAnnouncement[guild.id];
+    const channelId = db.banAnnouncement?.[guild.id];
     if (!channelId) return;
 
     const announceChannel = guild.channels.cache.get(channelId) ||
@@ -205,6 +275,19 @@ async function sendBanAnnouncement(guild, username, reason) {
     const text = `user: ${username}\nStatus: banned\nReason: ${reason || 'No reason provided.'}\nTime: perm`;
     await announceChannel.send(text).catch(e => console.error('Ban announcement error:', e.message));
 }
+
+// Real Discord ban event announcement
+const recentBotBans = new Set();
+
+client.on('guildBanAdd', async (ban) => {
+    const key = `${ban.guild.id}:${ban.user.id}`;
+    if (recentBotBans.has(key)) {
+        recentBotBans.delete(key);
+        return;
+    }
+    const reason = ban.reason || 'Banned by moderator.';
+    await sendBanAnnouncement(ban.guild, ban.user.username, reason);
+});
 
 async function applyWarn(channel, targetMember, reason) {
     const userId = targetMember.id;
@@ -235,7 +318,6 @@ async function applyWarn(channel, targetMember, reason) {
     }
 }
 
-// Insta-kick on join if blacklisted
 client.on('guildMemberAdd', async (member) => {
     const entry = isBannedUser(member.user);
     if (entry && member.kickable) {
@@ -243,7 +325,6 @@ client.on('guildMemberAdd', async (member) => {
     }
 });
 
-// Check all cached members every 1 second for blacklisted users
 setInterval(async () => {
     if (!db.bannedUsers.length) return;
 
@@ -345,11 +426,124 @@ setInterval(async () => {
 }, 2000);
 
 client.on('interactionCreate', async (interaction) => {
-    if (!interaction.isChatInputCommand()) return;
-    const { commandName, options, user, member, channel } = interaction;
     const eph = { flags: MessageFlags.Ephemeral };
 
     try {
+        // Button toggle for reaction roles
+        if (interaction.isButton() && interaction.customId.startsWith('rr_toggle:')) {
+            const messageId = interaction.customId.split(':')[1];
+            const panel = db.reactionRoles[messageId];
+            if (!panel) {
+                return interaction.reply({ content: 'This reaction role panel no longer exists.', ...eph });
+            }
+
+            const member = interaction.member;
+            if (!member) return;
+
+            const role = interaction.guild.roles.cache.get(panel.roleId) ||
+                await interaction.guild.roles.fetch(panel.roleId).catch(() => null);
+            if (!role) {
+                return interaction.reply({ content: 'Configured role was not found.', ...eph });
+            }
+
+            if (member.roles.cache.has(role.id)) {
+                await member.roles.remove(role).catch(() => null);
+                return interaction.reply({ content: `Removed **${role.name}**.`, ...eph });
+            } else {
+                await member.roles.add(role).catch(() => null);
+                return interaction.reply({ content: `Added **${role.name}**.`, ...eph });
+            }
+        }
+
+        // Select menu for /rredit
+        if (interaction.isStringSelectMenu() && interaction.customId === 'rredit_select') {
+            const messageId = interaction.values[0];
+            const panel = db.reactionRoles[messageId];
+            if (!panel) {
+                return interaction.reply({ content: 'Panel not found.', ...eph });
+            }
+
+            const newRoleId = pendingRoleEdits.get(interaction.user.id);
+            if (newRoleId) {
+                panel.roleId = newRoleId;
+                saveDB();
+            }
+
+            const modal = new ModalBuilder()
+                .setCustomId(`rredit_modal:${messageId}`)
+                .setTitle('Edit Reaction Role Panel');
+
+            const titleInput = new TextInputBuilder()
+                .setCustomId('rr_title')
+                .setLabel('Title')
+                .setStyle(TextInputStyle.Short)
+                .setValue(panel.title.slice(0, 100))
+                .setRequired(true);
+
+            const descInput = new TextInputBuilder()
+                .setCustomId('rr_desc')
+                .setLabel('Description')
+                .setStyle(TextInputStyle.Paragraph)
+                .setValue(panel.description.slice(0, 500))
+                .setRequired(true);
+
+            const labelInput = new TextInputBuilder()
+                .setCustomId('rr_label')
+                .setLabel('Button text')
+                .setStyle(TextInputStyle.Short)
+                .setValue((panel.label || 'Toggle Role').slice(0, 80))
+                .setRequired(true);
+
+            const emojiInput = new TextInputBuilder()
+                .setCustomId('rr_emoji')
+                .setLabel('Emoji (optional)')
+                .setStyle(TextInputStyle.Short)
+                .setValue((panel.emoji || '').slice(0, 32))
+                .setRequired(false);
+
+            modal.addComponents(
+                new ActionRowBuilder().addComponents(titleInput),
+                new ActionRowBuilder().addComponents(descInput),
+                new ActionRowBuilder().addComponents(labelInput),
+                new ActionRowBuilder().addComponents(emojiInput)
+            );
+
+            return interaction.showModal(modal);
+        }
+
+        // Modal submit for /rredit
+        if (interaction.isModalSubmit() && interaction.customId.startsWith('rredit_modal:')) {
+            const messageId = interaction.customId.split(':')[1];
+            const panel = db.reactionRoles[messageId];
+            if (!panel) {
+                return interaction.reply({ content: 'Panel not found.', ...eph });
+            }
+
+            panel.title = interaction.fields.getTextInputValue('rr_title').trim();
+            panel.description = interaction.fields.getTextInputValue('rr_desc').trim();
+            panel.label = interaction.fields.getTextInputValue('rr_label').trim();
+            panel.emoji = interaction.fields.getTextInputValue('rr_emoji').trim() || null;
+            saveDB();
+
+            const ch = interaction.guild.channels.cache.get(panel.channelId) ||
+                await interaction.guild.channels.fetch(panel.channelId).catch(() => null);
+            if (ch && ch.isTextBased()) {
+                const msg = await ch.messages.fetch(messageId).catch(() => null);
+                if (msg) {
+                    await msg.edit({
+                        embeds: [buildReactionRoleEmbed(panel)],
+                        components: [buildReactionRoleRow(messageId, panel)]
+                    });
+                }
+            }
+
+            pendingRoleEdits.delete(interaction.user.id);
+            return interaction.reply({ content: 'Reaction role panel updated.', ...eph });
+        }
+
+        if (!interaction.isChatInputCommand()) return;
+        const { commandName, options, user, member, channel } = interaction;
+
         if (commandName === 'coins') {
             if (!OWNER_ID || user.id !== OWNER_ID) {
                 return interaction.reply({ content: 'Owner only (set OWNER_ID in Railway).', ...eph });
@@ -425,10 +619,79 @@ client.on('interactionCreate', async (interaction) => {
             if (!targetChannel.isTextBased()) {
                 return interaction.reply({ content: 'Please select a text channel.', ...eph });
             }
-            if (!db.banAnnouncement) db.banAnnouncement = {};
             db.banAnnouncement[interaction.guild.id] = targetChannel.id;
             saveDB();
             return interaction.reply(`Ban announcements will now be sent to ${targetChannel}.`);
+        }
+
+        if (commandName === 'reaction-roles') {
+            if (!hasCmdPerm(user.id, 'reaction-roles', member)) {
+                return interaction.reply({ content: 'You do not have permission to use this command.', ...eph });
+            }
+            const targetChannel = options.getChannel('channel');
+            if (!targetChannel.isTextBased()) {
+                return interaction.reply({ content: 'Please select a text channel.', ...eph });
+            }
+            const role = options.getRole('role');
+            const panel = {
+                guildId: interaction.guild.id,
+                channelId: targetChannel.id,
+                title: options.getString('title'),
+                description: options.getString('description') || 'Select a role below.',
+                roleId: role.id,
+                label: options.getString('button'),
+                emoji: options.getString('emoji') || null
+            };
+
+            const tempRow = buildReactionRoleRow('pending', panel);
+            const sent = await targetChannel.send({
+                embeds: [buildReactionRoleEmbed(panel)],
+                components: [tempRow]
+            });
+
+            await sent.edit({
+                embeds: [buildReactionRoleEmbed(panel)],
+                components: [buildReactionRoleRow(sent.id, panel)]
+            });
+
+            db.reactionRoles[sent.id] = panel;
+            saveDB();
+
+            return interaction.reply({ content: `Reaction role panel created in ${targetChannel}.`, ...eph });
+        }
+
+        if (commandName === 'rredit') {
+            if (!hasCmdPerm(user.id, 'rredit', member)) {
+                return interaction.reply({ content: 'You do not have permission to use this command.', ...eph });
+            }
+
+            const guildPanels = Object.entries(db.reactionRoles)
+                .filter(([, p]) => p.guildId === interaction.guild.id)
+                .slice(0, 25);
+
+            if (!guildPanels.length) {
+                return interaction.reply({ content: 'No reaction role panels found in this server.', ...eph });
+            }
+
+            const newRole = options.getRole('role');
+            pendingRoleEdits.set(user.id, newRole ? newRole.id : null);
+
+            const menu = new StringSelectMenuBuilder()
+                .setCustomId('rredit_select')
+                .setPlaceholder('Choose a reaction role panel to edit')
+                .addOptions(
+                    guildPanels.map(([msgId, p]) => ({
+                        label: p.title.slice(0, 100),
+                        description: `Button: ${p.label}`.slice(0, 100),
+                        value: msgId
+                    }))
+                );
+
+            return interaction.reply({
+                content: 'Select the panel you want to edit:',
+                components: [new ActionRowBuilder().addComponents(menu)],
+                ...eph
+            });
         }
 
         const gambling = [
