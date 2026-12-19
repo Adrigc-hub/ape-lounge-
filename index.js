@@ -10,7 +10,6 @@ const {
 } = require('discord.js');
 const fs = require('fs');
 
-// === ENVIRONMENT VARIABLES (RAILWAY) ===
 const TOKEN = process.env.TOKEN;
 const CLIENT_ID = process.env.CLIENT_ID;
 const GUILD_ID = process.env.GUILD_ID || '';
@@ -21,13 +20,13 @@ if (!TOKEN || !CLIENT_ID) {
     process.exit(1);
 }
 
-// === LOCAL DATABASE (JSON) ===
 const DB_FILE = './database.json';
 let db = {
-    balances: {},     // { userId: amount }
-    warns: {},        // { userId: count }
-    linkPerms: [],    // [userId, ...]
-    commandPerms: {}  // { userId: ['command1', 'command2'] }
+    balances: {},
+    warns: {},
+    linkPerms: [],
+    commandPerms: {},
+    banAnnouncement: {}
 };
 
 if (fs.existsSync(DB_FILE)) {
@@ -44,7 +43,7 @@ function saveDB() {
 
 function getBalance(userId) {
     if (typeof db.balances[userId] !== 'number') {
-        db.balances[userId] = 1000; // Starting balance
+        db.balances[userId] = 1000;
     }
     return db.balances[userId];
 }
@@ -61,9 +60,7 @@ function hasCmdPerm(userId, cmdName, member) {
     return Array.isArray(db.commandPerms[userId]) && db.commandPerms[userId].includes(cmdName);
 }
 
-// === SLASH COMMAND DEFINITIONS ===
 const commands = [
-    // Economy & Moderation
     new SlashCommandBuilder()
         .setName('coins')
         .setDescription('Owner only: Add or remove gambling coins')
@@ -92,8 +89,14 @@ const commands = [
         .setDescription('Issue 1 public strike to a user (3 strikes = Ban)')
         .addUserOption(o => o.setName('user').setDescription('Target user').setRequired(true))
         .addStringOption(o => o.setName('reason').setDescription('Reason for the strike')),
-
-    // 10 Gambling Commands
+    new SlashCommandBuilder()
+        .setName('ban-announcement-edit')
+        .setDescription('Set the channel for automatic ban announcements')
+        .addChannelOption(o =>
+            o.setName('channel')
+                .setDescription('Channel where ban announcements will be sent')
+                .setRequired(true)
+        ),
     new SlashCommandBuilder()
         .setName('coinflip')
         .setDescription('Heads or tails (2x)')
@@ -144,7 +147,6 @@ const commands = [
         .addIntegerOption(o => o.setName('bet').setDescription('Bet amount').setRequired(true)),
 ].map(c => c.toJSON());
 
-// === DISCORD CLIENT ===
 const client = new Client({
     intents: [
         GatewayIntentBits.Guilds,
@@ -169,7 +171,19 @@ client.once('clientReady', async () => {
     }
 });
 
-// === STRIKES & AUTO-BAN ===
+async function sendBanAnnouncement(guild, username, reason) {
+    if (!db.banAnnouncement) db.banAnnouncement = {};
+    const channelId = db.banAnnouncement[guild.id];
+    if (!channelId) return;
+
+    const announceChannel = guild.channels.cache.get(channelId) ||
+        await guild.channels.fetch(channelId).catch(() => null);
+    if (!announceChannel || !announceChannel.isTextBased()) return;
+
+    const text = `user: ${username}\nStatus: banned\nReason: ${reason || 'No reason provided.'}\nTime: perm`;
+    await announceChannel.send(text).catch(e => console.error('Ban announcement error:', e.message));
+}
+
 async function applyWarn(channel, targetMember, reason) {
     const userId = targetMember.id;
     db.warns[userId] = (db.warns[userId] || 0) + 1;
@@ -185,8 +199,10 @@ async function applyWarn(channel, targetMember, reason) {
 
     if (count >= 3) {
         if (targetMember.bannable) {
-            await targetMember.ban({ reason: 'Reached 3 automatic strikes.' });
+            const banReason = 'Reached 3 automatic strikes.';
+            await targetMember.ban({ reason: banReason });
             await channel.send(`${targetMember.user.tag} has been banned for reaching 3 strikes.`);
+            await sendBanAnnouncement(targetMember.guild, targetMember.user.tag, banReason);
         } else {
             await channel.send(`Missing permissions to ban ${targetMember}.`);
         }
@@ -195,7 +211,6 @@ async function applyWarn(channel, targetMember, reason) {
     }
 }
 
-// === ANTI-LINK QUEUE (EVERY 2 SECONDS) ===
 const BLOCKED_DOMAINS = [
     'mediafire.com',
     'mega.nz',
@@ -269,7 +284,7 @@ setInterval(async () => {
         if (!member) continue;
 
         const isMod = member.permissions.has(PermissionsBitField.Flags.ManageRoles) ||
-                      member.permissions.has(PermissionsBitField.Flags.Administrator);
+            member.permissions.has(PermissionsBitField.Flags.Administrator);
 
         if (!isMod && !db.linkPerms.includes(member.id)) {
             try {
@@ -282,7 +297,6 @@ setInterval(async () => {
     }
 }, 2000);
 
-// === COMMAND HANDLER ===
 client.on('interactionCreate', async (interaction) => {
     if (!interaction.isChatInputCommand()) return;
     const { commandName, options, user, member, channel } = interaction;
@@ -329,7 +343,7 @@ client.on('interactionCreate', async (interaction) => {
 
         if (commandName === 'give-command-perms') {
             const isAdmin = (OWNER_ID && user.id === OWNER_ID) ||
-                            member?.permissions.has(PermissionsBitField.Flags.Administrator);
+                member?.permissions.has(PermissionsBitField.Flags.Administrator);
             if (!isAdmin) {
                 return interaction.reply({ content: 'Admins or the bot owner only.', ...eph });
             }
@@ -354,6 +368,20 @@ client.on('interactionCreate', async (interaction) => {
             const reason = options.getString('reason') || 'No reason provided.';
             await interaction.reply({ content: 'Strike applied.', ...eph });
             return applyWarn(channel, targetMember, reason);
+        }
+
+        if (commandName === 'ban-announcement-edit') {
+            if (!hasCmdPerm(user.id, 'ban-announcement-edit', member)) {
+                return interaction.reply({ content: 'You do not have permission to use this command.', ...eph });
+            }
+            const targetChannel = options.getChannel('channel');
+            if (!targetChannel.isTextBased()) {
+                return interaction.reply({ content: 'Please select a text channel.', ...eph });
+            }
+            if (!db.banAnnouncement) db.banAnnouncement = {};
+            db.banAnnouncement[interaction.guild.id] = targetChannel.id;
+            saveDB();
+            return interaction.reply(`Ban announcements will now be sent to ${targetChannel}.`);
         }
 
         const gambling = [
