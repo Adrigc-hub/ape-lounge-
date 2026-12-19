@@ -1,12 +1,12 @@
 {
-  "name": "ape-lounge-bot",
-  "version": "3.0.0",
+  "name": "ape-lounge",
+  "version": "1.0.0",
+  "description": "Bot de Discord Ape Lounge con gambling, economia, permisos y anti-links",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
   },
   "dependencies": {
-    "discord.js": "^14.16.3",
-    "express": "^4.19.2"
+    "discord.js": "^14.16.3"
   }
 }
