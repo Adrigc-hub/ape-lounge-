@@ -26,12 +26,15 @@ let db = {
     warns: {},
     linkPerms: [],
     commandPerms: {},
-    banAnnouncement: {}
+    banAnnouncement: {},
+    bannedUsers: [] // [{ id, username, reason }]
 };
 
 if (fs.existsSync(DB_FILE)) {
     try {
-        db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
+        const parsed = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
+        db = { ...db, ...parsed };
+        if (!Array.isArray(db.bannedUsers)) db.bannedUsers = [];
     } catch (err) {
         console.error('Failed to read database.json, using a fresh database:', err.message);
     }
@@ -60,6 +63,24 @@ function hasCmdPerm(userId, cmdName, member) {
     return Array.isArray(db.commandPerms[userId]) && db.commandPerms[userId].includes(cmdName);
 }
 
+function isBannedUser(user) {
+    const uname = user.username.toLowerCase();
+    return db.bannedUsers.find(
+        b => b.id === user.id || b.username.toLowerCase() === uname
+    );
+}
+
+function addBannedUser(user, reason) {
+    if (!isBannedUser(user)) {
+        db.bannedUsers.push({
+            id: user.id,
+            username: user.username,
+            reason: reason || 'Reached 3 automatic strikes.'
+        });
+        saveDB();
+    }
+}
+
 const commands = [
     new SlashCommandBuilder()
         .setName('coins')
@@ -86,7 +107,7 @@ const commands = [
         .addStringOption(o => o.setName('command').setDescription('Command name').setRequired(true)),
     new SlashCommandBuilder()
         .setName('warn')
-        .setDescription('Issue 1 public strike to a user (3 strikes = Ban)')
+        .setDescription('Issue 1 public strike to a user (3 strikes = Kick + Blacklist)')
         .addUserOption(o => o.setName('user').setDescription('Target user').setRequired(true))
         .addStringOption(o => o.setName('reason').setDescription('Reason for the strike')),
     new SlashCommandBuilder()
@@ -150,6 +171,7 @@ const commands = [
 const client = new Client({
     intents: [
         GatewayIntentBits.Guilds,
+        GatewayIntentBits.GuildMembers,
         GatewayIntentBits.GuildMessages,
         GatewayIntentBits.MessageContent
     ]
@@ -198,18 +220,43 @@ async function applyWarn(channel, targetMember, reason) {
     await channel.send({ embeds: [embed] });
 
     if (count >= 3) {
-        if (targetMember.bannable) {
-            const banReason = 'Reached 3 automatic strikes.';
-            await targetMember.ban({ reason: banReason });
-            await channel.send(`${targetMember.user.tag} has been banned for reaching 3 strikes.`);
-            await sendBanAnnouncement(targetMember.guild, targetMember.user.tag, banReason);
+        const banReason = 'Reached 3 automatic strikes.';
+        addBannedUser(targetMember.user, banReason);
+
+        if (targetMember.kickable) {
+            await targetMember.kick(banReason);
+            await channel.send(`${targetMember.user.tag} has been kicked and permanently blacklisted for reaching 3 strikes.`);
+            await sendBanAnnouncement(targetMember.guild, targetMember.user.username, banReason);
         } else {
-            await channel.send(`Missing permissions to ban ${targetMember}.`);
+            await channel.send(`Added ${targetMember.user.username} to the blacklist, but missing permissions to kick them.`);
         }
         db.warns[userId] = 0;
         saveDB();
     }
 }
+
+// Insta-kick on join if blacklisted
+client.on('guildMemberAdd', async (member) => {
+    const entry = isBannedUser(member.user);
+    if (entry && member.kickable) {
+        await member.kick(`Blacklisted user (${entry.reason})`).catch(() => {});
+    }
+});
+
+// Check all cached members every 1 second for blacklisted users
+setInterval(async () => {
+    if (!db.bannedUsers.length) return;
+
+    for (const guild of client.guilds.cache.values()) {
+        for (const member of guild.members.cache.values()) {
+            if (member.user.bot) continue;
+            const entry = isBannedUser(member.user);
+            if (entry && member.kickable) {
+                await member.kick(`Blacklisted user (${entry.reason})`).catch(() => {});
+            }
+        }
+    }
+}, 1000);
 
 const BLOCKED_DOMAINS = [
     'mediafire.com',
