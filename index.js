@@ -33,17 +33,21 @@ let db = {
     warns: {},
     linkPerms: [],
     commandPerms: {},
+    removeWarnPerms: [],
     banAnnouncement: {},
+    warnsChannel: {},
     bannedUsers: [],
-    reactionRoles: {} // { messageId: { guildId, channelId, title, description, roleId, label, emoji } }
+    reactionRoles: {}
 };
 
 if (fs.existsSync(DB_FILE)) {
     try {
         const parsed = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
         db = { ...db, ...parsed };
+        if (!Array.isArray(db.removeWarnPerms)) db.removeWarnPerms = [];
         if (!Array.isArray(db.bannedUsers)) db.bannedUsers = [];
         if (!db.banAnnouncement || typeof db.banAnnouncement !== 'object') db.banAnnouncement = {};
+        if (!db.warnsChannel || typeof db.warnsChannel !== 'object') db.warnsChannel = {};
         if (!db.reactionRoles || typeof db.reactionRoles !== 'object') db.reactionRoles = {};
     } catch (err) {
         console.error('Failed to read database.json, using a fresh database:', err.message);
@@ -140,6 +144,27 @@ const commands = [
         .setDescription('Issue 1 public strike to a user (3 strikes = Kick + Blacklist)')
         .addUserOption(o => o.setName('user').setDescription('Target user').setRequired(true))
         .addStringOption(o => o.setName('reason').setDescription('Reason for the strike')),
+    new SlashCommandBuilder()
+        .setName('remove-warn')
+        .setDescription('Remove warns from a user (Owner or authorized users only)')
+        .addUserOption(o => o.setName('user').setDescription('Target user').setRequired(true))
+        .addIntegerOption(o =>
+            o.setName('amount')
+                .setDescription('Number of warns to remove (default: 1)')
+                .setMinValue(1)
+        ),
+    new SlashCommandBuilder()
+        .setName('give-remove-warn-command')
+        .setDescription('Owner only: Grant a user permission to use /remove-warn')
+        .addUserOption(o => o.setName('user').setDescription('Target user').setRequired(true)),
+    new SlashCommandBuilder()
+        .setName('selectwarnschannel')
+        .setDescription('Select the channel where bad word warnings will be logged')
+        .addChannelOption(o =>
+            o.setName('channel')
+                .setDescription('Channel for warn logs')
+                .setRequired(true)
+        ),
     new SlashCommandBuilder()
         .setName('ban-announcement-edit')
         .setDescription('Set the channel for automatic ban announcements')
@@ -246,18 +271,23 @@ const client = new Client({
     ]
 });
 
-const pendingRoleEdits = new Map(); // interactionUserId -> roleId | null
+const pendingRoleEdits = new Map();
+const recentBotBans = new Set();
 
 client.once('clientReady', async () => {
     console.log(`Logged in as ${client.user.tag}`);
     try {
         const rest = new REST({ version: '10' }).setToken(TOKEN);
+        await rest.put(Routes.applicationCommands(CLIENT_ID), { body: [] });
+        console.log('Old global commands cleared.');
+
         if (GUILD_ID) {
+            await rest.put(Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID), { body: [] });
             await rest.put(Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID), { body: commands });
-            console.log('Guild slash commands registered.');
+            console.log('Guild slash commands refreshed.');
         } else {
             await rest.put(Routes.applicationCommands(CLIENT_ID), { body: commands });
-            console.log('Global slash commands registered.');
+            console.log('Global slash commands refreshed.');
         }
     } catch (e) {
         console.error('Failed to register commands:', e.message);
@@ -275,9 +305,6 @@ async function sendBanAnnouncement(guild, username, reason) {
     const text = `user: ${username}\nStatus: banned\nReason: ${reason || 'No reason provided.'}\nTime: perm`;
     await announceChannel.send(text).catch(e => console.error('Ban announcement error:', e.message));
 }
-
-// Real Discord ban event announcement
-const recentBotBans = new Set();
 
 client.on('guildBanAdd', async (ban) => {
     const key = `${ban.guild.id}:${ban.user.id}`;
@@ -312,6 +339,91 @@ async function applyWarn(channel, targetMember, reason) {
             await sendBanAnnouncement(targetMember.guild, targetMember.user.username, banReason);
         } else {
             await channel.send(`Added ${targetMember.user.username} to the blacklist, but missing permissions to kick them.`);
+        }
+        db.warns[userId] = 0;
+        saveDB();
+    }
+}
+
+const BAD_WORD_PATTERNS = [
+    /\bf+[\s._\-*#@!]*u+[\s._\-*#@!]*c+[\s._\-*#@!]*k+/i,
+    /\bf+[\s._\-*#@!]*c+[\s._\-*#@!]*k+/i,
+    /\bf+[\s._\-*#@!]*i+[\s._\-*#@!]*c+[\s._\-*#@!]*k+/i,
+    /\bf+r+i+c+k+/i,
+    /\bc+[\s._\-*#@!]*o+[\s._\-*#@!]*c+[\s._\-*#@!]*k+/i,
+    /\bc+[\s._\-*#@!]*[#*]+[\s._\-*#@!]*c+[\s._\-*#@!]*k+/i,
+    /\bn+[\s._\-*#@!]*i+[\s._\-*#@!]*g+[\s._\-*#@!]*g+(?:e+r+|a+)?/i,
+    /\bstupid\b/i,
+    /\bdumb(?:ass)?\b/i,
+    /\bass(?:hole)?\b/i,
+    /\bshit(?:ty)?\b/i,
+    /\bbitch(?:es)?\b/i
+];
+
+function normalizeText(text) {
+    return text
+        .toLowerCase()
+        .replace(/[#*@!$]/g, '')
+        .replace(/0/g, 'o')
+        .replace(/1/g, 'i')
+        .replace(/3/g, 'e')
+        .replace(/4/g, 'a')
+        .replace(/5/g, 's');
+}
+
+function hasBadWord(content) {
+    const raw = content.toLowerCase();
+    const cleaned = normalizeText(content);
+    return BAD_WORD_PATTERNS.some(regex => regex.test(raw) || regex.test(cleaned));
+}
+
+async function applyBadWordWarn(msg, member) {
+    const userId = member.id;
+    db.warns[userId] = (db.warns[userId] || 0) + 1;
+    saveDB();
+    const count = db.warns[userId];
+
+    const publicEmbed = new EmbedBuilder()
+        .setTitle('⚠️ Watch Your Language')
+        .setColor(count >= 3 ? 0xFF0000 : 0xFFA500)
+        .setDescription(
+            `${member}, don't say bad words, if you think this is a mistake make a ticket\n` +
+            `*warn: **${count}** of 3*`
+        )
+        .setFooter({ text: 'Ape Lounge Auto-Mod' })
+        .setTimestamp();
+
+    await msg.channel.send({ embeds: [publicEmbed] }).catch(() => {});
+
+    const logChannelId = db.warnsChannel?.[msg.guild.id];
+    if (logChannelId) {
+        const logChannel = msg.guild.channels.cache.get(logChannelId) ||
+            await msg.guild.channels.fetch(logChannelId).catch(() => null);
+
+        if (logChannel && logChannel.isTextBased()) {
+            const logEmbed = new EmbedBuilder()
+                .setTitle('🛡️ Bad Word Warning Logged')
+                .setColor(count >= 3 ? 0xFF0000 : 0xFFCC00)
+                .addFields(
+                    { name: 'User', value: `${member} (${member.user.username})`, inline: true },
+                    { name: 'Channel', value: `${msg.channel}`, inline: true },
+                    { name: 'Strikes', value: `${count}/3`, inline: true },
+                    { name: 'Message Deleted', value: `||${msg.content.slice(0, 500)}||` }
+                )
+                .setTimestamp();
+
+            await logChannel.send({ embeds: [logEmbed] }).catch(() => {});
+        }
+    }
+
+    if (count >= 3) {
+        const banReason = 'Reached 3 automatic strikes (bad words).';
+        addBannedUser(member.user, banReason);
+
+        if (member.kickable) {
+            await member.kick(banReason).catch(() => {});
+            await msg.channel.send(`${member.user.tag} has been kicked and blacklisted for reaching 3 strikes.`).catch(() => {});
+            await sendBanAnnouncement(msg.guild, member.user.username, banReason);
         }
         db.warns[userId] = 0;
         saveDB();
@@ -407,12 +519,23 @@ setInterval(async () => {
     const batch = messageQueue.splice(0, messageQueue.length);
 
     for (const msg of batch) {
-        if (!isRiskyLink(msg.content)) continue;
         const member = msg.member;
         if (!member) continue;
 
         const isMod = member.permissions.has(PermissionsBitField.Flags.ManageRoles) ||
             member.permissions.has(PermissionsBitField.Flags.Administrator);
+
+        if (!isMod && hasBadWord(msg.content)) {
+            try {
+                await msg.delete();
+                await applyBadWordWarn(msg, member);
+            } catch (e) {
+                console.error('Bad word filter error:', e.message);
+            }
+            continue;
+        }
+
+        if (!isRiskyLink(msg.content)) continue;
 
         if (!isMod && !db.linkPerms.includes(member.id)) {
             try {
@@ -429,7 +552,6 @@ client.on('interactionCreate', async (interaction) => {
     const eph = { flags: MessageFlags.Ephemeral };
 
     try {
-        // Button toggle for reaction roles
         if (interaction.isButton() && interaction.customId.startsWith('rr_toggle:')) {
             const messageId = interaction.customId.split(':')[1];
             const panel = db.reactionRoles[messageId];
@@ -455,7 +577,6 @@ client.on('interactionCreate', async (interaction) => {
             }
         }
 
-        // Select menu for /rredit
         if (interaction.isStringSelectMenu() && interaction.customId === 'rredit_select') {
             const messageId = interaction.values[0];
             const panel = db.reactionRoles[messageId];
@@ -511,7 +632,6 @@ client.on('interactionCreate', async (interaction) => {
             return interaction.showModal(modal);
         }
 
-        // Modal submit for /rredit
         if (interaction.isModalSubmit() && interaction.customId.startsWith('rredit_modal:')) {
             const messageId = interaction.customId.split(':')[1];
             const panel = db.reactionRoles[messageId];
@@ -609,6 +729,49 @@ client.on('interactionCreate', async (interaction) => {
             const reason = options.getString('reason') || 'No reason provided.';
             await interaction.reply({ content: 'Strike applied.', ...eph });
             return applyWarn(channel, targetMember, reason);
+        }
+
+        if (commandName === 'remove-warn') {
+            const isOwner = OWNER_ID && user.id === OWNER_ID;
+            const hasPerm = Array.isArray(db.removeWarnPerms) && db.removeWarnPerms.includes(user.id);
+            if (!isOwner && !hasPerm) {
+                return interaction.reply({ content: 'Only the bot owner (or users granted permission) can use /remove-warn.', ...eph });
+            }
+            const target = options.getUser('user');
+            const amount = options.getInteger('amount') || 1;
+            const current = db.warns[target.id] || 0;
+            if (current <= 0) {
+                return interaction.reply({ content: `${target} currently has no warns.`, ...eph });
+            }
+            const removed = Math.min(amount, current);
+            db.warns[target.id] = Math.max(0, current - amount);
+            saveDB();
+            return interaction.reply(`Removed **${removed}** warn(s) from ${target}. Current warns: **${db.warns[target.id]}/3**.`);
+        }
+
+        if (commandName === 'give-remove-warn-command') {
+            if (!OWNER_ID || user.id !== OWNER_ID) {
+                return interaction.reply({ content: 'Owner only (set OWNER_ID in Railway).', ...eph });
+            }
+            const target = options.getUser('user');
+            if (!db.removeWarnPerms.includes(target.id)) {
+                db.removeWarnPerms.push(target.id);
+                saveDB();
+            }
+            return interaction.reply(`${target} can now use \`/remove-warn\`.`);
+        }
+
+        if (commandName === 'selectwarnschannel') {
+            if (!hasCmdPerm(user.id, 'selectwarnschannel', member)) {
+                return interaction.reply({ content: 'You do not have permission to use this command.', ...eph });
+            }
+            const targetChannel = options.getChannel('channel');
+            if (!targetChannel.isTextBased()) {
+                return interaction.reply({ content: 'Please select a text channel.', ...eph });
+            }
+            db.warnsChannel[interaction.guild.id] = targetChannel.id;
+            saveDB();
+            return interaction.reply(`Bad word warnings will now be logged in ${targetChannel}.`);
         }
 
         if (commandName === 'ban-announcement-edit') {
