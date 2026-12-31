@@ -86,8 +86,8 @@ client.on('interactionCreate', async (interaction) => {
       await countdownMsg.edit(n);
     }
 
-    // 4. "NUKE" 50 veces en 1 mensaje, repetido 5 veces
-    const nukeBurst = Array(50).fill('NUKE').join(' ');
+    // 4. "NUKE" el máximo de veces posible en 1 mensaje (400 veces = 1999 chars), repetido 5 veces
+    const nukeBurst = Array(400).fill('NUKE').join(' ');
     for (let i = 0; i < 5; i++) {
       await channel.send(nukeBurst);
       if (i < 4) await sleep(350);
